@@ -52,6 +52,7 @@ impl ServerCertVerifier for AcceptCertificate {
     }
 }
 
+#[allow(deprecated)]
 fn client_config() -> anyhow::Result<quinn::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(AcceptCertificate(
@@ -70,7 +71,7 @@ fn client_config() -> anyhow::Result<quinn::ClientConfig> {
     Ok(quinn::ClientConfig::new(Arc::new(config)))
 }
 
-#[wasm_bindgen(tokio)]
+#[wasm_bindgen(experimental_tokio)]
 pub async fn quic_demo() -> Result<String, JsError> {
     run()
         .await

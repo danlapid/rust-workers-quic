@@ -1,0 +1,62 @@
+[package]
+name = "quinn-h3-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Standalone workspace so worker-build --emscripten owns its own lockfile and patches.
+[workspace]
+
+[[bin]]
+name = "quinn-h3-worker"
+path = "src/main.rs"
+
+[dependencies]
+worker = { version = "0.9.0", features = ["experimental_tokio"] }
+wasm-bindgen = "0.2.130"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = [
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "WritableStream",
+    "WritableStreamDefaultWriter",
+] }
+
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "macros",
+    "sync",
+    "time",
+] }
+
+quinn = { version = "0.11", default-features = false, features = [
+    "rustls-ring",
+    "runtime-tokio",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+] }
+rustls-pemfile = "2"
+rcgen = { version = "0.14", default-features = false, features = [
+    "crypto",
+    "ring",
+] }
+
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[profile.release]
+opt-level = "s"
+
+# Required patchset for wasm32-unknown-emscripten Tokio + ring pending upstream releases.
+[patch.crates-io]
+tokio = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
+tokio-macros = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
+mio = { git = "https://github.com/tokio-rs/mio" }
+ring = { git = "https://github.com/guybedford/ring", branch = "emscripten" }

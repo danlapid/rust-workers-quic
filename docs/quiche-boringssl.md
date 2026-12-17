@@ -1,47 +1,38 @@
 # quiche + BoringSSL on `wasm32-unknown-emscripten`
 
-The quiche demo uses Cloudflare's `tokio-quiche` crate, which drives `quiche` over a Tokio
-`UdpSocket`, and its normal `boring` dependency. Cargo builds `boring-sys` and its bundled
-BoringSSL; there is no manual or setup-time BoringSSL build.
+Both the production Cloudflare Worker (`workers/quiche-h3`) and the Node.js outbound client demo
+(`demos/quiche`) compile Cloudflare's `quiche` and its bundled **BoringSSL** (`boring-sys`)
+straight from crates.io to `wasm32-unknown-emscripten` with **zero source patches**.
 
-`scripts/run-quiche.sh` provides the two pieces of target configuration that upstream
-build scripts do not infer:
+## Build configuration
 
-- `cmake/boringssl-emscripten.cmake` sets `OPENSSL_NO_ASM` and loads Emscripten's CMake
-  toolchain. BoringSSL has no WebAssembly assembly implementation.
-- `BINDGEN_EXTRA_CLANG_ARGS` supplies the Emscripten target, sysroot, and
-  `-fvisibility=default` to `boring-sys` bindgen.
+`scripts/emscripten-env.sh` supplies the pieces that `boring-sys`'s build script does not infer
+automatically:
 
-## Why the visibility flag is needed
+- `cmake/boringssl-emscripten.cmake` sets `OPENSSL_NO_ASM=ON` and includes Emscripten's standard
+  CMake toolchain file.
+- `BINDGEN_EXTRA_CLANG_ARGS` supplies `-target wasm32-unknown-emscripten`, `-fvisibility=default`,
+  and the Emscripten sysroot include paths to `libclang`.
+- `-Clink-arg=-sDEFAULT_TO_CXX`: `worker-build --emscripten` passes `-fwasm-exceptions` in
+  `EMCC_CFLAGS`, so BoringSSL's C++ sources reference `std::terminate()`; `-sDEFAULT_TO_CXX`
+  links `libc++`/`libc++abi`.
+- On macOS, `scripts/emscripten-env.sh` wraps `emcc`/`em++` in a direct Python launcher shim so
+  `/bin/sh` is bypassed when `rustc` passes large `EXPORTED_FUNCTIONS` lists (>150 KB).
 
-Emscripten's clang defaults to hidden symbol visibility. BoringSSL's `OPENSSL_EXPORT`
-macro expands to empty, so libclang reports its functions with hidden visibility and
-bindgen omits them. `-fvisibility=default` makes bindgen emit the functions. No bindgen
-or `boring-sys` source patch is needed.
+## Why `-fvisibility=default` is needed
 
-## Upstream quiche fix
+Emscripten's clang defaults to hidden symbol visibility, and BoringSSL's `OPENSSL_EXPORT` macro
+expands to empty on Emscripten. Without `-fvisibility=default`, `libclang` reports BoringSSL
+symbols as hidden and `bindgen` omits them.
 
-quiche previously declared the C `void` functions `AES_ecb_encrypt` and
-`CRYPTO_chacha_20` as returning Rust `c_void`. Native ABIs tolerated the mismatch, but
-WebAssembly includes the result in the function type and trapped at runtime. Upstream
-[PR #2535](https://github.com/cloudflare/quiche/pull/2535) corrected the declarations.
-The demo pins quiche `0.29.3`, which includes that fix.
+## Production Worker architecture (`workers/quiche-h3`)
 
-## Tokio adapter compatibility
+`quiche` is sans-I/O, making it a natural fit for Workers' inbound UDP `connect()` API:
 
-`tokio-quiche 0.19.1` is used with all default features, including qlog gzip and zstd.
-Two small target adaptations are applied to its pinned quiche workspace dependencies:
-
-- `datagram-socket` excludes `tokio::net::UnixDatagram` on Emscripten, where Tokio does
-  not provide Unix-domain datagram sockets. Its UDP support remains unchanged.
-- quiche builds only its Rust library. The unused `staticlib` and `cdylib` C ABI outputs
-  otherwise perform intermediate side-module links that require every qlog compression
-  dependency to be PIC.
-
-Quanta, pulled in by Foundations telemetry, uses its existing POSIX monotonic clock on
-Emscripten through a separate small patch.
-
-## Remaining limitations
-
-- The demo uses single-datagram UDP without GSO/GRO.
-- Certificate verification is disabled with `verify_peer(false)` for this transport PoC.
+- Each incoming client `(IP, port)` UDP flow triggers `#[event(connect(udp))]`.
+- `workers/quiche-h3/src/udp.rs` wraps `worker_sys::Socket` in a cancel-safe datagram reader/writer
+  that handles both raw `Uint8Array` chunks (`workerd >= 2026-12-16`) and `Datagram` objects.
+- `workers/quiche-h3/src/tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` secrets (or an ephemeral
+  `rcgen` self-signed cert in dev) to Emscripten's in-memory `/tmp` filesystem for BoringSSL.
+- QUIC UDP payloads are capped to **1,200 bytes** (`discover_pmtu(false)`) so Spectrum UDP never
+  drops fragmented packets.

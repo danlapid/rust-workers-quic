@@ -1,0 +1,21 @@
+{
+  "name": "rust-workers-quic",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "wrangler": "^4.175.0"
+  },
+  "scripts": {
+    "dev:quinn": "cd workers/quinn-h3 && npx wrangler dev",
+    "dev:quiche": "cd workers/quiche-h3 && npx wrangler dev",
+    "deploy:quinn": "cd workers/quinn-h3 && npx wrangler deploy",
+    "deploy:quiche": "cd workers/quiche-h3 && npx wrangler deploy",
+    "test:quinn": "bash scripts/test-worker-h3.sh quinn",
+    "test:quiche": "bash scripts/test-worker-h3.sh quiche",
+    "test:workers": "bash scripts/test-worker-h3.sh both"
+  }
+}

@@ -1,0 +1,12 @@
+[build]
+target = "wasm32-unknown-emscripten"
+
+# worker-build --emscripten supplies these and the emcc link args via RUSTFLAGS;
+# repeating them here lets `cargo check` work directly.
+[target.wasm32-unknown-emscripten]
+rustflags = [
+    "-Crelocation-model=static",
+    "-Cllvm-args=-wasm-use-legacy-eh=false",
+    "--cfg=tokio_unstable",
+    "--cfg=wasm_bindgen_unstable_tokio",
+]

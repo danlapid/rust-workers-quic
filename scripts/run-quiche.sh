@@ -1,35 +1,43 @@
 #!/usr/bin/env bash
-# Build the quiche QUIC/HTTP-3 demo (demos/quiche) for wasm32-unknown-emscripten
-# and run it under Node. Cargo builds boring-sys's bundled BoringSSL; this script
-# supplies its Emscripten CMake and bindgen configuration.
-#
-# Run scripts/setup.sh once first. No configuration needed — just:  bash scripts/run-quiche.sh
+# Build and run the Node.js outbound quiche + BoringSSL HTTP/3 client demo
+# using the Emscripten + wasm-bindgen toolchain cached by worker-build.
 set -euo pipefail
 
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
-WORK="$REPO/.work"
-CF="$WORK/emscripten"
-WB="$WORK/wasm-bindgen/target/release"
-LLVM="$(brew --prefix llvm)"   # libclang for boring-sys bindgen
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$REPO/scripts/emscripten-env.sh"
 
-# clang resource dir (headers for the wasm target), if this LLVM provides one.
-RES="$("$LLVM/bin/clang" -print-resource-dir 2>/dev/null || true)"
+EMSDK_DIR="$(find_worker_build_emsdk)" || {
+  echo "error: Emscripten cache not found; run 'bash scripts/setup.sh' first." >&2
+  exit 1
+}
+BINDGEN_DIR="$(find_worker_build_bindgen_dir)" || {
+  echo "error: wasm-bindgen CLI not found; run 'bash scripts/setup.sh' first." >&2
+  exit 1
+}
+NODE_BIN="$(find_node_24_plus "$EMSDK_DIR")" || {
+  echo "error: Node >= 24 not found." >&2
+  exit 1
+}
+
+REAL_EM_DIR="$EMSDK_DIR/upstream/emscripten"
+SHIM_DIR="$(prepare_emscripten_shim "$REPO" "$REAL_EM_DIR")"
+EM_VER="$(basename "$EMSDK_DIR" | sed 's/^emsdk-//')"
+CACHE_ROOT="$(worker_build_cache_root)"
+
+configure_boringssl_env "$REPO" "$REAL_EM_DIR"
+
+export EM_CONFIG="$CACHE_ROOT/emscripten-$EM_VER.config"
+export EMSCRIPTEN="$SHIM_DIR"
+export EMCC_CFLAGS="-fwasm-exceptions -sWASM_LEGACY_EXCEPTIONS=0"
+export BINARYEN_CORES="${BINARYEN_CORES:-1}"
+export PATH="$SHIM_DIR:$BINDGEN_DIR:$PATH"
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER="$SHIM_DIR/emcc"
 
 SRC="$REPO/demos/quiche"
-export EM_CONFIG="$CF/.emscripten_cf"
-export EMSCRIPTEN="$CF"
-export PATH="$CF:$WB:$PATH"
-export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER="$CF/emcc"
-# BoringSSL has no wasm assembly implementation. The wrapper selects its C
-# implementation and then loads Emscripten's standard CMake toolchain.
-export CMAKE_TOOLCHAIN_FILE="$REPO/cmake/boringssl-emscripten.cmake"
-export LIBCLANG_PATH="$LLVM/lib"
-export BINDGEN_EXTRA_CLANG_ARGS="-target wasm32-unknown-emscripten -fvisibility=default --sysroot=$CF/cache/sysroot${RES:+ -resource-dir $RES -isystem $RES/include} -isystem $CF/cache/sysroot/include/wasm32-emscripten -isystem $CF/cache/sysroot/include"
-
 echo "==> cargo build -p quiche-demo --target wasm32-unknown-emscripten --release"
-( cd "$SRC" && cargo build -p quiche-demo --target wasm32-unknown-emscripten --release )
+(cd "$SRC" && cargo build -p quiche-demo --target wasm32-unknown-emscripten --release)
 
 OUT="$REPO/target/wasm32-unknown-emscripten/release"
 cp "$SRC/run_quiche.mjs" "$OUT/"
-echo "==> node run_quiche.mjs"
-( cd "$OUT" && node run_quiche.mjs )
+echo "==> $NODE_BIN run_quiche.mjs"
+(cd "$OUT" && "$NODE_BIN" run_quiche.mjs)

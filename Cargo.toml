@@ -1,33 +1,18 @@
 [workspace]
 members = ["demos/quinn_h3", "demos/quiche"]
-exclude = [".work"]
+exclude = [".work", "workers"]
 resolver = "2"
 
 [workspace.dependencies]
-js-sys = { path = ".work/wasm-bindgen/crates/js-sys" }
-wasm-bindgen = { path = ".work/wasm-bindgen" }
-wasm-bindgen-futures = { path = ".work/wasm-bindgen/crates/futures" }
+js-sys = "0.3.107"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
 
 [patch.crates-io]
-datagram-socket = { path = ".work/quiche-tokio/datagram-socket" }
-js-sys = { path = ".work/wasm-bindgen/crates/js-sys" }
-wasm-bindgen = { path = ".work/wasm-bindgen" }
-wasm-bindgen-futures = { path = ".work/wasm-bindgen/crates/futures" }
-wasm-bindgen-macro-support = { path = ".work/wasm-bindgen/crates/macro-support" }
-wasm-bindgen-shared = { path = ".work/wasm-bindgen/crates/shared" }
-libc = { path = ".work/libc" }
-mio = { git = "https://github.com/guybedford/mio", rev = "a62c9e46833fc255c9217ab9aa362c6221ed4401" }
-octets = { path = ".work/quiche-tokio/octets" }
-qlog = { path = ".work/quiche-tokio/qlog" }
-quanta = { path = ".work/quanta" }
-quiche = { path = ".work/quiche-tokio/quiche" }
-ring = { path = ".work/ring" }
-socket2 = { git = "https://github.com/rust-lang/socket2", rev = "239dd83a4ced08e514d2c38942aab99791119f0d" }
-tokio = { path = ".work/tokio/tokio" }
-tokio-macros = { path = ".work/tokio/tokio-macros" }
-
-[patch."https://github.com/guybedford/libc"]
-libc = { path = ".work/libc" }
+tokio = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
+tokio-macros = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
+mio = { git = "https://github.com/tokio-rs/mio" }
+ring = { git = "https://github.com/guybedford/ring", branch = "emscripten" }
 
 [profile.release]
 opt-level = "s"
