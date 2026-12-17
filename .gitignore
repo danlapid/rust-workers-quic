@@ -7,6 +7,10 @@ vendor/
 # Build output
 target/
 **/target/
+build/
+**/build/
+.wrangler/
+**/.wrangler/
 node_modules/
 
 # Generated emscripten / wasm-bindgen output (the demo's .js/.wasm land in target/)
@@ -15,6 +19,10 @@ node_modules/
 
 # Secrets / machine-specific — never commit
 *.pem
+*.key
+*.crt
+.dev.vars
+**/.dev.vars
 .emscripten_cf
 
 # Misc

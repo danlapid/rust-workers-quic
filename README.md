@@ -1,162 +1,107 @@
 # rust-workers-quic
 
-[![demos](https://github.com/danlapid/rust-workers-quic/actions/workflows/ci.yml/badge.svg)](https://github.com/danlapid/rust-workers-quic/actions/workflows/ci.yml)
+[![ci](https://github.com/danlapid/rust-workers-quic/actions/workflows/ci.yml/badge.svg)](https://github.com/danlapid/rust-workers-quic/actions/workflows/ci.yml)
 
-**Proof that Rust compiled to `wasm32-unknown-emscripten` can make a real HTTP/3
-(QUIC) request to the public internet using `tokio` sockets — running on Node.js.**
+**Production-ready HTTP/3 (QUIC) servers running in Rust on Cloudflare Workers** (compiled to
+`wasm32-unknown-emscripten` via `worker-build --emscripten` over [Cloudflare Workers Inbound UDP](https://developers.cloudflare.com/changelog/post/2026-12-16-inbound-udp/)),
+proven on **both** major Rust QUIC stacks — **`quinn`** (`rustls` + `ring` + `h3`) and
+**`quiche`** (Cloudflare's QUIC/H3 + `BoringSSL`) — alongside updated Node.js outbound HTTP/3
+client demos.
 
+```sh
+$ curl --http3-only -k https://127.0.0.1:4433/
+{"ok":true,"stack":"quinn","tls":"rustls+ring","protocol":"HTTP/3","cert_mode":"ephemeral-self-signed","peer":"127.0.0.1:51182","path":"/","message":"Hello from HTTP/3 on Cloudflare Workers (quinn)!"}
+
+$ curl --http3-only -k https://127.0.0.1:4434/
+{"ok":true,"stack":"quiche","tls":"BoringSSL","protocol":"HTTP/3","cert_mode":"ephemeral-self-signed","peer":"127.0.0.1:50498","path":"/","message":"Hello from HTTP/3 on Cloudflare Workers (quiche + BoringSSL)!"}
 ```
-HTTP/3 GET OK: cloudflare-quic.com (104.18.26.14:443) alpn=h3 rtt=40ms
-status=200 OK body=125959B first_line="<!DOCTYPE html>"
-```
-
-This repository is a reproducible proof-of-concept. A Rust program is compiled to
-`wasm32-unknown-emscripten`, and, via Guy Bedford's Emscripten, mio, and Tokio forks,
-it uses **async `tokio` UDP sockets** to complete a
-**QUIC handshake and an HTTP/3 (ALPN `h3`) GET** against `cloudflare-quic.com` over the
-real internet (200 OK, ~126 KB of HTML), executed under Node.js.
-
-There are **two demos**, proving the same result on the two major Rust QUIC stacks:
-
-- **`quinn`** (TLS via **rustls + ring**) — the original PoC (`demos/quinn_h3/src/main.rs`).
-- **`quiche`** (Cloudflare's own QUIC/H3, TLS via **BoringSSL** through the `boring`
-  crate) — a second demo (`demos/quiche/`) that also does a full HTTP/3 GET. Cargo compiles
-  the bundled BoringSSL to wasm. See [`docs/quiche-boringssl.md`](docs/quiche-boringssl.md).
-
-It builds on [Guy Bedford](https://github.com/guybedford)'s work bringing full POSIX
-networking (epoll, async DNS, raw TCP/UDP sockets over `node:net`/`node:dgram`, and a
-`tokio` reactor) to the `wasm32-unknown-emscripten` target.
-
-> **Scope:** the POC targets **Node.js**. Cloudflare Workers is the eventual home for the
-> same crate, but is out of scope here — it needs `node:dgram` in the Workers runtime,
-> which is being added separately. Nothing in this POC depends on it.
 
 ---
 
-## The stack
+## Architecture
+
+### Production Cloudflare Workers (Inbound UDP -> QUIC / HTTP/3)
 
 ```
-  h3 (HTTP/3)  ──►  quinn (QUIC/TLS 1.3)
-     │   quinn-udp Unix socket path
+  HTTP/3 client (curl --http3-only / browser / QUIC client)
+     │  UDP datagrams (<= 1200B MTU)
      ▼
-  tokio::net::UdpSocket        ← standard Tokio API over Guy's mio backend
-     │   mio over the epoll reactor
+  Cloudflare Spectrum UDP (Worker origin) / wrangler dev local UDP trigger
+     │  #[event(connect(udp))] — one invocation per client (IP, port) flow
      ▼
-  emscripten libc + JS FS      ← epoll + async DNS + -sNODERAWSOCKETS (Guy's fork)
+  workers/quinn-h3  (quinn + h3 + rustls/ring, ~1.7 MB Wasm)
+  workers/quiche-h3 (quiche + BoringSSL, ~1.7 MB Wasm)
+     │  wasm32-unknown-emscripten + worker-build --emscripten + Tokio LocalEventLoop
      ▼
-  node:net / node:dgram  →  the internet  →  QUIC endpoint
+  HTTP/3 responses: GET /, GET /health, POST /echo
 ```
 
-TLS 1.3 is provided by **rustls + ring** in the quinn demo; the quiche demo uses
-**BoringSSL**. Both build on Emscripten without assembly.
+- **Zero manual fork checkouts or source patches:** builds on stable Rust (`1.100.1`), `worker` /
+  `worker-build` `0.9.0`, `wasm-bindgen` `0.2.130`, and `worker-build`'s auto-provisioned Emscripten
+  SDK.
+- **Both QUIC stacks on Workers:**
+  - [`workers/quinn-h3/`](workers/quinn-h3/) implements `quinn::AsyncUdpSocket` over the Workers
+    inbound UDP stream and runs `h3::server` on Workers' `experimental_tokio` `LocalEventLoop`.
+  - [`workers/quiche-h3/`](workers/quiche-h3/) drives Cloudflare's sans-I/O `quiche` + `BoringSSL`
+    directly over the Workers inbound UDP stream.
+- **Production TLS & MTU:** loads `TLS_CERT_PEM` / `TLS_KEY_PEM` from Worker secrets (falling back
+  to an ephemeral `rcgen` self-signed cert in dev) and caps QUIC datagrams to **1,200 bytes**
+  (`discover_pmtu(false)`) to avoid UDP fragmentation on Spectrum.
+- **Production deployment guide:** see [`docs/deploy-prod.md`](docs/deploy-prod.md).
 
-## Why quinn?
+### Node.js Outbound HTTP/3 Client Demos
 
-`quinn` is the de-facto pure-Rust QUIC implementation, is `tokio`-native, and uses
-`rustls` — the exact TLS stack that already works on emscripten. Emscripten implements
-the `recvmmsg` operation used by quinn-udp's normal Unix backend. This keeps Quinn and
-quinn-udp unmodified and needs no C crypto library.
+Workers currently exposes inbound UDP (`connect()`) while `node:dgram` remains a stub (no outbound
+UDP). The original Node.js outbound HTTP/3 client demos (`demos/quinn_h3/` and `demos/quiche/`)
+remain in the repo, updated to the same modern Emscripten + `wasm-bindgen 0.2.130` toolchain with
+zero cloned forks or patches.
 
-## Also quiche (BoringSSL)
+---
 
-The second demo (`demos/quiche/`) uses **quiche**, Cloudflare's own QUIC/HTTP-3 library,
-which does TLS via **BoringSSL** (through the `boring` crate). BoringSSL was initially
-assumed intractable on emscripten, but Cargo can compile it to wasm (`OPENSSL_NO_ASM`) and
-run it on Node. The target configuration and upstream wasm FFI fix are documented in
-[`docs/quiche-boringssl.md`](docs/quiche-boringssl.md). The demo uses Cloudflare's
-`tokio-quiche` adapter to drive quiche's sans-I/O state machines over the same Emscripten
-`tokio::net::UdpSocket`. (`s2n-quic` pulls aws-lc-rs, which remains intractable on
-Emscripten.)
-
-## What's in here
+## Repo layout
 
 | Path | What |
 | --- | --- |
-| `demos/quinn_h3/` | **The quinn demo.** `h3` + `quinn` using its normal Tokio runtime and quinn-udp Unix backend, doing an HTTP/3 GET to `cloudflare-quic.com`. |
-| `demos/quiche/` | **The quiche demo.** `tokio-quiche` + BoringSSL over the Emscripten `tokio::net::UdpSocket`. |
-| `patches/` | Reproducible compatibility patches for wasm-bindgen and tokio-quiche dependencies. |
-| `cmake/boringssl-emscripten.cmake` | Selects BoringSSL's portable C implementation and loads the Emscripten CMake toolchain for Cargo's `boring-sys` build. |
-| `scripts/` | `setup.sh` (clone dependencies + apply patches + toolchain), `run-quinn_h3.sh` (quinn demo), `run-quiche.sh` (quiche demo). No user-supplied configuration is required. |
-| `.github/workflows/ci.yml` | CI that provisions the toolchain and runs **both** demos on macOS, asserting the success sentinels. |
-| `docs/branch-map.md` | Exact revisions and provisioning methods for nonstandard dependencies. |
-| `AGENTS.md` | Orientation + hard-won build knowledge for contributors and coding agents. |
+| `workers/quinn-h3/` | **Production Cloudflare Worker:** HTTP/3 server over inbound UDP using `quinn` + `h3` + `rustls` (`ring`). |
+| `workers/quiche-h3/` | **Production Cloudflare Worker:** HTTP/3 server over inbound UDP using `quiche` + `BoringSSL`. |
+| `demos/quinn_h3/` | Node.js outbound HTTP/3 GET demo (`quinn` + `h3` -> `cloudflare-quic.com`). |
+| `demos/quiche/` | Node.js outbound HTTP/3 GET demo (`quiche` + `BoringSSL` -> `cloudflare-quic.com`). |
+| `cmake/boringssl-emscripten.cmake` | BoringSSL `OPENSSL_NO_ASM` + Emscripten CMake toolchain wrapper. |
+| `scripts/` | `setup.sh`, `test-worker-h3.sh`, `build-quiche-worker.sh`, `run-quinn_h3.sh`, `run-quiche.sh`. |
+| `docs/deploy-prod.md` | Deploying to Cloudflare Workers + Spectrum UDP + TLS secrets. |
+| `docs/quiche-boringssl.md` | Compiling `quiche` + BoringSSL to `wasm32-unknown-emscripten`. |
+| `docs/branch-map.md` | Exact toolchain versions and remaining Cargo git patches. |
 
-> Run `scripts/setup.sh` before building. It provisions five pinned Guy Bedford forks plus
-> pinned quanta and quiche checkouts under `.work`; Cargo fetches mio, socket2, quinn-udp, and
-> registry dependencies.
-> The run scripts set the target environment and execute the generated modules under Node.
+---
 
 ## Quickstart
 
-Prereqs: `git`, a recent Rust toolchain with `rustup`, **Node.js ≥ 24** (JSPI +
-`node:dgram` `bindSync`/`connectSync`; Node 26 recommended), Python 3, `cmake` (for
-BoringSSL), a C toolchain, and a system **emscripten** for its LLVM/binaryen backend plus a
-`libclang` for bindgen — on macOS: `brew install emscripten llvm cmake` (`setup.sh`
-auto-detects the Homebrew emscripten backend; the `cf` fork frontend is cloned for you).
+Prereqs: Rust (`rustup` installs `1.100.1` + `wasm32-unknown-emscripten` from `rust-toolchain.toml`),
+Node.js >= 22, Python 3, `cmake` + `llvm` (for BoringSSL in `quiche`), and HTTP/3-enabled `curl`
+(on macOS: `brew install llvm cmake curl`).
 
 ```sh
-# 1. One-time setup: clones pinned dependencies, applies the compatibility
-#    patches, builds the patched wasm-bindgen CLI, and configures emcc.
-#    Everything lands under ./.work (git-ignored).
-./scripts/setup.sh
+# 1. One-time setup: installs worker-build 0.9.0, Wrangler, and caches Emscripten
+bash scripts/setup.sh
 
-# 2. Build + run the quinn QUIC demo under Node.
-./scripts/run-quinn_h3.sh
+# 2. Build and test both HTTP/3 Workers end-to-end via wrangler dev + HTTP/3 curl
+npm run test:workers
+
+# Or run interactively:
+npm run dev:quinn    # HTTP :8787, HTTP/3 UDP :4433
+npm run dev:quiche   # HTTP :8788, HTTP/3 UDP :4434
+
+# 3. Deploy to Cloudflare Workers (see docs/deploy-prod.md for TLS secrets & Spectrum UDP)
+npm run deploy:quinn
+npm run deploy:quiche
 ```
 
-Expected tail:
-
-```
-QUIC handshake OK: alpn=h3; rtt=40ms
-sending HTTP/3 GET https://cloudflare-quic.com/ ...
-HTTP/3 GET OK: cloudflare-quic.com (...) alpn=h3 status=200 OK body=125959B first_line="<!DOCTYPE html>"
-QUIC-H3-ON-EMSCRIPTEN-OK
-```
-
-To build BoringSSL through Cargo and run the **quiche** demo instead:
+To run the Node.js outbound HTTP/3 client demos:
 
 ```sh
-./scripts/run-quiche.sh
+bash scripts/run-quinn_h3.sh
+bash scripts/run-quiche.sh
 ```
-
-Expected tail:
-
-```
-QUIC handshake and HTTP/3 connection established
-HTTP/3 GET OK (tokio-quiche): cloudflare-quic.com (...) status=200 server="cloudflare" body=125959B first_line="<!DOCTYPE html>"
-QUIC-H3-QUICHE-ON-EMSCRIPTEN-OK
-```
-
-## A note on certificate verification
-
-If you run behind a TLS-inspecting VPN/proxy with a private CA (e.g. corporate
-Zero-Trust), strict certificate verification will fail (`UnknownIssuer`, or an
-`UnsupportedSignatureAlgorithm` if the private CA uses a key `ring` doesn't implement,
-such as ECDSA P-521). The QUIC transport is unaffected.
-
-The quinn transport PoC uses a verifier that checks the server's handshake signature via
-`ring` but accepts the certificate chain path, so it remains demonstrable through an
-inspecting proxy. This is intentionally not production certificate verification.
-
-## Status & next steps
-
-- ✅ tokio async DNS + `TcpStream` on Node (emscripten reactor).
-- ✅ standard `tokio::net::UdpSocket` over Guy's Emscripten mio backend.
-- ✅ `quinn` QUIC handshake to `cloudflare-quic.com` over the internet, on Node.
-- ✅ HTTP/3 GET over that connection (`h3` + `h3-quinn`) — 200 OK, real HTML body.
-- ✅ **BoringSSL compiled to wasm; `tokio-quiche` GET on Node** — 200 OK, same
-  body (second demo).
-- ✅ **CI** (`.github/workflows/ci.yml`) provisions the toolchain and runs both demos on macOS.
-- ✅ Tokio UDP and libc `in6_pktinfo` are supplied by the pinned Guy Bedford branches.
-- ⬜ Upstream the remaining BoringSSL Emscripten build configuration.
-- ⬜ Same crate on Cloudflare Workers, once the runtime exposes `node:dgram`.
-
-## Credits
-
-The heavy lifting — epoll, async DNS, raw sockets, and the tokio reactor on
-`wasm32-unknown-emscripten` — is [Guy Bedford](https://github.com/guybedford)'s work in
-his forks of emscripten, mio, tokio, wasm-bindgen, libc, and ring. See
-[`docs/branch-map.md`](docs/branch-map.md).
 
 ## License
 

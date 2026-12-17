@@ -1,12 +1,4 @@
-name: demos
-
-# Proves both QUIC demos end-to-end on Node: builds Rust -> wasm32-unknown-emscripten
-# via the pinned fork toolchain and does a real HTTP/3 GET to cloudflare-quic.com.
-#
-# Runner: macOS. setup.sh clones the guybedford emscripten `cf` fork (the patched
-# frontend) and borrows its LLVM/binaryen/node backend from Homebrew's emscripten
-# (auto-detected). emsdk is not used — it has no prebuilt backend for these
-# versions on Apple Silicon, which the macos runners are.
+name: ci
 
 on:
   push:
@@ -19,72 +11,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  demos:
-    name: build + run quinn & quiche demos (macOS)
+  workers-and-demos:
+    name: build + test Workers (quinn & quiche) and Node demos (macOS)
     runs-on: macos-14
-    timeout-minutes: 75
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v4
 
-      # Node >= 24 (26 recommended): JSPI + node:dgram bindSync/connectSync. Used to
-      # RUN the demos, and as the backend NODE_JS (setup.sh uses `node` from PATH).
       - uses: actions/setup-node@v4
         with:
-          node-version: '26'
+          node-version: '24'
 
-      # Match the repository's dated nightly pin.
-      - name: Install Rust nightly + wasm32-unknown-emscripten
+      - name: Install Rust toolchain from rust-toolchain.toml
         run: |
-          rustup toolchain install nightly-2026-07-20 --profile minimal --target wasm32-unknown-emscripten
-          rustup default nightly-2026-07-20
           rustc -V && cargo -V
 
-      - name: Install toolchain deps (emscripten backend, libclang, cmake)
+      - name: Install native build & HTTP/3 test deps
         run: |
           brew update
-          # `emscripten` provides the LLVM/binaryen backend the cf fork's emcc drives
-          # (setup.sh auto-detects it via `brew --prefix emscripten`); `llvm` provides
-          # a libclang.dylib for boring-sys bindgen; `cmake` builds BoringSSL.
-          brew install emscripten llvm cmake
+          brew install llvm cmake curl
 
-      # Cache the heavy, deterministic setup output (forks and patched
-      # wasm-bindgen CLI) keyed on the inputs that affect it.
-      - name: Cache .work (forks + toolchain)
+      - name: Cache worker-build Emscripten & bindgen
         uses: actions/cache@v4
         with:
-          path: ${{ github.workspace }}/.work
-          key: rwq-work-${{ runner.os }}-${{ hashFiles('scripts/setup.sh', 'patches/**', 'docs/branch-map.md') }}
+          path: |
+            ~/Library/Caches/worker-build
+            ~/.cargo/bin/worker-build
+          key: rwq-wb-${{ runner.os }}-0.9.0
 
-      - name: Cache cargo registry
+      - name: Cache cargo registry & git
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rwq-cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'demos/**/Cargo.toml') }}
+          key: rwq-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'workers/**/Cargo.lock', 'rust-toolchain.toml') }}
 
-      - name: Setup (clone pinned dependencies, apply patches, build wasm-bindgen CLI)
+      - name: Setup (worker-build, wrangler, Emscripten cache)
         run: bash scripts/setup.sh
 
-      - name: quinn demo — HTTP/3 GET to cloudflare-quic.com
+      - name: Test quinn & quiche HTTP/3 Workers via wrangler dev + HTTP/3 curl
+        run: bash scripts/test-worker-h3.sh both
+
+      - name: Run Node.js quinn outbound HTTP/3 demo
         run: |
           set -o pipefail
           bash scripts/run-quinn_h3.sh 2>&1 | tee run-quinn.log
           grep -q 'QUIC-H3-ON-EMSCRIPTEN-OK' run-quinn.log
 
-      - name: quiche demo — HTTP/3 GET to cloudflare-quic.com
+      - name: Run Node.js quiche outbound HTTP/3 demo
         run: |
           set -o pipefail
           bash scripts/run-quiche.sh 2>&1 | tee run-quiche.log
           grep -q 'QUIC-H3-QUICHE-ON-EMSCRIPTEN-OK' run-quiche.log
-
-      - name: Upload logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: demo-logs
-          path: |
-            run-quinn.log
-            run-quiche.log
-          if-no-files-found: ignore

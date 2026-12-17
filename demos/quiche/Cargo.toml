@@ -1,5 +1,4 @@
-# The quiche demo is a member of the repository workspace. The run script
-# configures boring-sys to compile its bundled BoringSSL for wasm.
+# Node.js outbound HTTP/3 client demo using Cloudflare's quiche + BoringSSL.
 [package]
 name = "quiche-demo"
 version = "0.1.0"
@@ -10,23 +9,19 @@ name = "quiche-demo"
 path = "src/main.rs"
 
 [dependencies]
-# wasm-bindgen comes from Guy's fork with the repository's single source patch.
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 
-# The async substrate: the emscripten tokio (net = reactor UdpSocket + async DNS).
 tokio = { version = "1", default-features = false, features = [
     "rt",
     "macros",
-    "sync",
     "time",
     "net",
-    "io-util",
 ] }
 
-# Cloudflare's Tokio adapter drives quiche and HTTP/3 over the standard Tokio
-# UdpSocket. Keep its default features enabled so the complete crate is tested.
-tokio-quiche = "0.19.1"
-
+# Pin 0.29.3: 0.30.1 temporarily caps libc < 0.2.190, which conflicts with
+# mio 1.2.6's Emscripten epoll bindings needed for tokio::net::UdpSocket.
+quiche = "=0.29.3"
+getrandom = "0.4"
 anyhow = "1"

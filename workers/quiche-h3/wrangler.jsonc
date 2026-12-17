@@ -1,0 +1,25 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "rust-workers-quic-quiche",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-16",
+  "compatibility_flags": ["nodejs_compat"],
+  "build": {
+    "command": "bash ../../scripts/build-quiche-worker.sh",
+    "watch_dir": ["src", "Cargo.toml", ".cargo"]
+  },
+  "dev": {
+    "ip": "127.0.0.1",
+    "port": 8788
+  },
+  "connect": [
+    {
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 4434
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}
