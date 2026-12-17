@@ -38,14 +38,19 @@ If `TLS_CERT_PEM` / `TLS_KEY_PEM` are not set, the Worker falls back to an ephem
 Look up the deployed Worker's immutable tag (32-character ID) and create a Spectrum UDP application on your zone (Pro/Business zones include 1 UDP Worker-origin app on a single port; Enterprise zones require the Spectrum Enterprise add-on):
 
 ```sh
+# Look up the Worker's 32-character ID
+cf workers get rust-workers-quic-quinn   # or rust-workers-quic-quiche
+
 # Create a Spectrum UDP app targeting the Worker on port 443
+# (Use --body so cf does not send default TCP-only flags like argo_smart_routing)
 cf spectrum apps create \
   --zone <your-zone-id-or-domain> \
-  --protocol udp/443 \
-  --traffic-type worker \
-  --origin-worker-id <worker-tag> \
-  --dns-type CNAME \
-  --dns-name quic.<your-domain>
+  --body '{
+    "protocol": "udp/443",
+    "dns": { "type": "CNAME", "name": "quic.<your-domain>" },
+    "traffic_type": "worker",
+    "origin_worker_id": "<worker-tag>"
+  }'
 ```
 
 Or via the Cloudflare API (`POST /zones/$ZONE_ID/spectrum/apps`):
