@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# End-to-end local test for the production HTTP/3 Workers (quinn and/or quiche).
-# Starts `wrangler dev` with local UDP ingress and exercises GET /, GET /health,
-# POST /echo, and 404 over real HTTP/3 (`curl --http3-only -k`).
+# End-to-end local test for the HTTP/3 Workers (quinn and/or quiche) over node:dgram.
+# Starts `wrangler dev` with local UDP ingress + udp_egress and exercises:
+#   - HTTP GET /health
+#   - Inbound HTTP/3: GET /, GET /health, POST /echo, 404, and concurrent clients
+#   - Outbound HTTP/3: GET /client (dials cloudflare-quic.com via node:dgram)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,6 +57,7 @@ test_worker() {
   http_health="$("$CURL_BIN" -sf "http://127.0.0.1:${http_port}/health")"
   echo "  HTTP  GET /health -> $http_health"
   echo "$http_health" | grep -q "\"stack\":\"$expected_stack\""
+  echo "$http_health" | grep -q '"transport":"node:dgram"'
 
   local h3_root
   h3_root="$("$CURL_BIN" --http3-only -k -sf --max-time 10 "https://127.0.0.1:${udp_port}/")"
@@ -84,10 +87,34 @@ test_worker() {
     return 1
   fi
 
+  # Concurrent inbound HTTP/3 clients over the shared node:dgram socket
+  local tmp_a="/tmp/h3-conc-${name}-a" tmp_b="/tmp/h3-conc-${name}-b"
+  "$CURL_BIN" --http3-only -k -sf --max-time 10 -X POST -d "conc-a-${name}" "https://127.0.0.1:${udp_port}/echo" >"$tmp_a" &
+  local p1=$!
+  "$CURL_BIN" --http3-only -k -sf --max-time 10 -X POST -d "conc-b-${name}" "https://127.0.0.1:${udp_port}/echo" >"$tmp_b" &
+  local p2=$!
+  wait "$p1" "$p2"
+  test "$(cat "$tmp_a")" = "conc-a-${name}"
+  test "$(cat "$tmp_b")" = "conc-b-${name}"
+  rm -f "$tmp_a" "$tmp_b"
+  echo "  HTTP3 concurrent  -> PASS (2 concurrent clients)"
+
+  # Outbound HTTP/3 client via GET /client over node:dgram (udp_egress)
+  local cf_ip client_url client_resp
+  cf_ip="$(dig +short A cloudflare-quic.com 2>/dev/null | head -n 1 || true)"
+  client_url="http://127.0.0.1:${http_port}/client?host=cloudflare-quic.com"
+  if [ -n "$cf_ip" ]; then
+    client_url="${client_url}&ip=${cf_ip}"
+  fi
+  client_resp="$("$CURL_BIN" -sf --max-time 25 "$client_url")"
+  echo "  HTTP  GET /client -> $client_resp"
+  echo "$client_resp" | grep -q '"ok":true'
+  echo "$client_resp" | grep -q '"status":200'
+
   kill "$wpid" 2>/dev/null || true
   wait "$wpid" 2>/dev/null || true
   trap - RETURN
-  echo "PASS: $name Worker HTTP/3 end-to-end verified!"
+  echo "PASS: $name Worker HTTP/3 (inbound + outbound over node:dgram) verified!"
 }
 
 case "$TARGET" in

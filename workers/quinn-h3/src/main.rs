@@ -1,26 +1,35 @@
-//! Production Cloudflare Worker serving HTTP/3 (QUIC) over inbound UDP using
-//! `quinn` + `h3` + `rustls` (`ring`) compiled to `wasm32-unknown-emscripten`.
+//! Cloudflare Worker serving and dialing HTTP/3 (QUIC) over `node:dgram` using
+//! stock `quinn` + `h3` + `rustls` (`ring`) compiled to `wasm32-unknown-emscripten`.
 //!
-//! - `#[event(connect)]` receives inbound UDP flows (from Spectrum UDP in prod
-//!   or `wrangler dev` locally) and terminates QUIC + TLS 1.3 + HTTP/3 in Rust.
-//! - `#[event(fetch)]` serves an HTTP status/health endpoint.
+//! - `connect` routes inbound UDP flows (Spectrum UDP / `wrangler dev`) through
+//!   `cloudflare:node`'s `handleAsNodeConnection` into a standard
+//!   `quinn::Endpoint::server` backed by Emscripten `-sNODERAWSOCKETS` (`node:dgram`).
+//! - `fetch` serves HTTP status/health endpoints and `GET /client`, which dials an
+//!   outbound HTTP/3 server directly from Workers via `quinn::Endpoint::client`
+//!   over `node:dgram` (`udp_egress`).
 
 mod tls;
-mod udp;
 
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode};
-use quinn::{Endpoint, EndpointConfig, TokioRuntime};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::Serialize;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
 use worker::{
-    console_debug, console_error, console_log, event, worker_sys, Context, Env, Error, Request,
-    Response,
+    console_debug, console_error, console_log, event, worker_sys, Context, Env, Request, Response,
+    Socket,
 };
 
-use crate::udp::WorkerUdpHandle;
+const DEFAULT_UDP_PORT: u16 = 4433;
+static SERVER_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn main() {}
 
@@ -29,6 +38,7 @@ struct StatusBody<'a> {
     ok: bool,
     stack: &'static str,
     tls: &'static str,
+    transport: &'static str,
     protocol: &'a str,
     cert_mode: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,14 +49,31 @@ struct StatusBody<'a> {
     message: Option<&'static str>,
 }
 
+#[derive(Serialize)]
+struct ClientResult {
+    ok: bool,
+    stack: &'static str,
+    tls: &'static str,
+    transport: &'static str,
+    target: String,
+    peer: String,
+    alpn: String,
+    status: u16,
+    body_bytes: usize,
+    rtt_ms: f64,
+    preview: String,
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
     let cert_mode = tls::cert_mode(&env).as_str();
-    match req.path().as_str() {
+    let url = req.url()?;
+    match url.path() {
         "/health" => Response::from_json(&StatusBody {
             ok: true,
             stack: "quinn",
             tls: "rustls+ring",
+            transport: "node:dgram",
             protocol: "HTTP",
             cert_mode,
             peer: None,
@@ -57,86 +84,108 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response
             ok: true,
             stack: "quinn",
             tls: "rustls+ring",
+            transport: "node:dgram",
             protocol: "HTTP",
             cert_mode,
             peer: None,
             path: Some("/".to_string()),
-            message: Some("Send HTTP/3 over UDP to this Worker's Spectrum UDP endpoint."),
+            message: Some(
+                "HTTP/3 server on inbound UDP (node:dgram) + outbound HTTP/3 client at GET /client.",
+            ),
         }),
+        "/client" => {
+            let mut host = "cloudflare-quic.com".to_string();
+            let mut port: u16 = 443;
+            let mut path = "/".to_string();
+            let mut ip_override: Option<std::net::IpAddr> = None;
+            for (k, v) in url.query_pairs() {
+                match k.as_ref() {
+                    "host" if !v.is_empty() => host = v.into_owned(),
+                    "port" => {
+                        if let Ok(p) = v.parse() {
+                            port = p;
+                        }
+                    }
+                    "path" if !v.is_empty() => path = v.into_owned(),
+                    "ip" => {
+                        if let Ok(ip) = v.parse() {
+                            ip_override = Some(ip);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match outbound_h3_get(&host, port, &path, ip_override).await {
+                Ok(res) => Response::from_json(&res),
+                Err(e) => Response::error(format!("outbound HTTP/3 failed: {e:#}"), 502),
+            }
+        }
         _ => Response::error("Not Found", 404),
     }
 }
 
-#[event(connect(udp))]
-async fn connect(socket: worker_sys::Socket, env: Env, _ctx: Context) -> worker::Result<()> {
-    if socket.protocol().as_deref() != Some("udp") {
-        return Err(Error::RustError(format!(
-            "quinn-h3-worker expects UDP ingress, got {:?}",
-            socket.protocol()
-        )));
+/// Routes each inbound UDP flow to the stock `quinn::Endpoint::server` bound on
+/// `node:dgram`. Runs on the ambient event loop so the bound UDP socket outlives
+/// any single flow.
+#[wasm_bindgen(experimental_tokio)]
+pub async fn connect_udp(
+    socket: worker_sys::Socket,
+    env: Env,
+    _ctx: JsValue,
+) -> std::result::Result<(), JsValue> {
+    if !SERVER_STARTED.swap(true, Ordering::Relaxed) {
+        if let Err(e) = start_h3_server(&socket, &env).await {
+            SERVER_STARTED.store(false, Ordering::Relaxed);
+            return Err(js_sys::Error::new(&format!("quinn server init error: {e:#}")).into());
+        }
     }
 
-    let (server_config, cert_mode) = tls::load_server_config(&env)
-        .map_err(|e| Error::RustError(format!("TLS config error: {e:#}")))?;
-    let handle = WorkerUdpHandle::from_inbound(socket)
+    Socket::from(socket)
+        .handle_as_node_connection()
         .await
-        .map_err(|e| Error::RustError(format!("UDP init error: {e:#}")))?;
+        .map_err(|e| js_sys::Error::new(&e.to_string()).into())
+}
 
-    let peer = handle.peer_addr;
-    let flow_closed = handle.flow_closed.clone();
+async fn start_h3_server(socket: &worker_sys::Socket, env: &Env) -> anyhow::Result<()> {
+    let port = local_port_of(socket).await.unwrap_or(DEFAULT_UDP_PORT);
+    let (server_config, cert_mode) = tls::load_server_config(env)?;
+    let bind_addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
+    console_log!("quinn HTTP/3 server bound on {bind_addr} via node:dgram");
+    tokio::spawn(accept_loop(endpoint, cert_mode.as_str()));
+    Ok(())
+}
 
-    let endpoint = Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        Some(server_config),
-        handle.socket.clone(),
-        Arc::new(TokioRuntime),
-    )
-    .map_err(|e| Error::RustError(format!("quinn endpoint error: {e}")))?;
+async fn local_port_of(socket: &worker_sys::Socket) -> Option<u16> {
+    let info_val = JsFuture::from(socket.opened().ok()?).await.ok()?;
+    let local_addr = js_sys::Reflect::get(&info_val, &JsValue::from_str("localAddress"))
+        .ok()?
+        .as_string()?;
+    local_addr.rsplit_once(':')?.1.parse().ok()
+}
 
-    // Serve QUIC connections arriving on this peer's UDP flow until the flow
-    // closes or the client finishes its session.
-    let closed_fut = flow_closed.notified();
-    tokio::pin!(closed_fut);
-
-    loop {
-        let incoming = tokio::select! {
-            _ = &mut closed_fut => break,
-            inc = endpoint.accept() => match inc {
-                Some(inc) => inc,
-                None => break,
-            },
-        };
-
-        let cert_mode_str = cert_mode.as_str();
-        let connection = tokio::select! {
-            _ = &mut closed_fut => break,
-            conn = incoming => match conn {
+async fn accept_loop(endpoint: quinn::Endpoint, cert_mode: &'static str) {
+    while let Some(incoming) = endpoint.accept().await {
+        let peer = incoming.remote_address();
+        tokio::spawn(async move {
+            let connection = match incoming.await {
                 Ok(conn) => conn,
                 Err(e) => {
                     console_error!("quinn handshake failed from {peer}: {e}");
-                    continue;
+                    return;
                 }
-            },
-        };
-
-        console_log!("quinn QUIC connection established from {peer}");
-        if let Err(e) = serve_h3_connection(connection, peer.to_string(), cert_mode_str).await {
-            let msg = format!("{e:#}");
-            if msg.contains("absence of any error") || msg.contains("H3_NO_ERROR") {
-                console_debug!("quinn H3 connection closed cleanly ({peer})");
-            } else {
-                console_error!("quinn H3 connection ended ({peer}): {msg}");
+            };
+            console_log!("quinn QUIC connection established from {peer}");
+            if let Err(e) = serve_h3_connection(connection, peer.to_string(), cert_mode).await {
+                let msg = format!("{e:#}");
+                if msg.contains("absence of any error") || msg.contains("H3_NO_ERROR") {
+                    console_debug!("quinn H3 connection closed cleanly ({peer})");
+                } else {
+                    console_error!("quinn H3 connection ended ({peer}): {msg}");
+                }
             }
-        }
-        // Give the outbound writer task a moment to flush CONNECTION_CLOSE frames.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        break;
+        });
     }
-
-    endpoint.close(0u32.into(), b"done");
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    handle.close();
-    Ok(())
 }
 
 async fn serve_h3_connection(
@@ -150,7 +199,7 @@ async fn serve_h3_connection(
     while let Some(resolver) = h3_conn.accept().await? {
         let (req, stream) = resolver.resolve_request().await?;
         let peer = peer.clone();
-        tokio::task::spawn_local(async move {
+        tokio::spawn(async move {
             if let Err(e) = handle_h3_request(req, stream, peer, cert_mode).await {
                 console_error!("quinn H3 request error: {e:#}");
             }
@@ -174,11 +223,12 @@ async fn handle_h3_request(
                 ok: true,
                 stack: "quinn",
                 tls: "rustls+ring",
+                transport: "node:dgram",
                 protocol: "HTTP/3",
                 cert_mode,
                 peer: Some(peer),
                 path: Some(path),
-                message: Some("Hello from HTTP/3 on Cloudflare Workers (quinn)!"),
+                message: Some("Hello from HTTP/3 on Cloudflare Workers (quinn + node:dgram)!"),
             })?;
             (StatusCode::OK, "application/json", Bytes::from(payload))
         }
@@ -187,6 +237,7 @@ async fn handle_h3_request(
                 ok: true,
                 stack: "quinn",
                 tls: "rustls+ring",
+                transport: "node:dgram",
                 protocol: "HTTP/3",
                 cert_mode,
                 peer: Some(peer),
@@ -237,4 +288,230 @@ async fn handle_h3_request(
     }
     stream.finish().await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Outbound HTTP/3 client (GET /client) over Workers node:dgram (udp_egress)
+// ---------------------------------------------------------------------------
+
+// Accepts the certificate chain path so local dev & corporate TLS proxies work,
+// while still verifying the TLS 1.3 handshake signature with ring.
+#[derive(Debug)]
+struct AcceptCertificate(rustls::crypto::WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for AcceptCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, signature, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, signature, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+fn client_config() -> anyhow::Result<quinn::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = Arc::new(AcceptCertificate(
+        provider.signature_verification_algorithms,
+    ));
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow::anyhow!("TLS protocol config: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| anyhow::anyhow!("QUIC client config: {e}"))?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
+
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_tls));
+    cfg.transport_config(Arc::new(transport));
+    Ok(cfg)
+}
+
+async fn resolve_peer(
+    host: &str,
+    port: u16,
+    ip_override: Option<std::net::IpAddr>,
+) -> anyhow::Result<SocketAddr> {
+    if let Some(ip) = ip_override {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        let addrs: Vec<SocketAddr> = addrs.collect();
+        if let Some(peer) = addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .copied()
+            .or_else(|| addrs.first().copied())
+        {
+            return Ok(peer);
+        }
+    }
+    // Fallback to Cloudflare DoH when the Emscripten toolchain does not yet
+    // include async getaddrinfo (`emscripten_dns_lookup_async`).
+    let doh_url = format!("https://cloudflare-dns.com/dns-query?name={host}&type=A");
+    let headers = worker::Headers::new();
+    headers
+        .set("accept", "application/dns-json")
+        .map_err(|e| anyhow::anyhow!("doh header error: {e}"))?;
+    let mut init = worker::RequestInit::new();
+    init.with_method(worker::Method::Get).with_headers(headers);
+    let req = worker::Request::new_with_init(&doh_url, &init)
+        .map_err(|e| anyhow::anyhow!("doh request error: {e}"))?;
+    let mut resp = worker::Fetch::Request(req)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("doh fetch error: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("doh json error: {e}"))?;
+    if let Some(answers) = json.get("Answer").and_then(|v| v.as_array()) {
+        for ans in answers {
+            if ans.get("type").and_then(|t| t.as_u64()) == Some(1) {
+                if let Some(ip_str) = ans.get("data").and_then(|d| d.as_str()) {
+                    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                        return Ok(SocketAddr::new(ip, port));
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("no DNS A record found for {host}")
+}
+
+async fn outbound_h3_get(
+    host: &str,
+    port: u16,
+    path: &str,
+    ip_override: Option<std::net::IpAddr>,
+) -> anyhow::Result<ClientResult> {
+    let peer = resolve_peer(host, port, ip_override).await?;
+
+    let bind_addr: SocketAddr = if peer.is_ipv4() {
+        "0.0.0.0:0".parse()?
+    } else {
+        "[::]:0".parse()?
+    };
+    let mut endpoint = quinn::Endpoint::client(bind_addr)?;
+    endpoint.set_default_client_config(client_config()?);
+
+    let connection = tokio::time::timeout(Duration::from_secs(15), endpoint.connect(peer, host)?)
+        .await
+        .map_err(|_| anyhow::anyhow!("QUIC connect timed out"))??;
+
+    let alpn = connection
+        .handshake_data()
+        .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|d| d.protocol)
+        .map(|p| String::from_utf8_lossy(&p).into_owned())
+        .unwrap_or_default();
+    let rtt_ms = connection.stats().path.rtt.as_secs_f64() * 1000.0;
+
+    let (mut driver, mut requests) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .map_err(|e| anyhow::anyhow!("initialize HTTP/3: {e}"))?;
+    let drive = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let authority = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    let target = format!("https://{authority}{path}");
+    let request = HttpRequest::get(&target)
+        .header("user-agent", "rust-workers-quic/quinn")
+        .body(())?;
+
+    let mut stream = requests
+        .send_request(request)
+        .await
+        .map_err(|e| anyhow::anyhow!("send HTTP/3 request: {e}"))?;
+    stream
+        .finish()
+        .await
+        .map_err(|e| anyhow::anyhow!("finish HTTP/3 request: {e}"))?;
+    let status = stream
+        .recv_response()
+        .await
+        .map_err(|e| anyhow::anyhow!("receive HTTP/3 response: {e}"))?
+        .status()
+        .as_u16();
+
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream
+        .recv_data()
+        .await
+        .map_err(|e| anyhow::anyhow!("receive HTTP/3 body: {e}"))?
+    {
+        while chunk.has_remaining() {
+            let slice = chunk.chunk();
+            body.extend_from_slice(slice);
+            let n = slice.len();
+            chunk.advance(n);
+        }
+    }
+
+    let preview = String::from_utf8_lossy(&body)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+
+    drop(requests);
+    let _ = drive.await;
+    endpoint.close(0u32.into(), b"done");
+
+    Ok(ClientResult {
+        ok: true,
+        stack: "quinn",
+        tls: "rustls+ring",
+        transport: "node:dgram",
+        target,
+        peer: peer.to_string(),
+        alpn,
+        status,
+        body_bytes: body.len(),
+        rtt_ms,
+        preview,
+    })
 }

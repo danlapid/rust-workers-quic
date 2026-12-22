@@ -3,7 +3,7 @@
   "name": "rust-workers-quic-quinn",
   "main": "build/index.js",
   "compatibility_date": "2026-12-16",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["udp_egress", "experimental"],
   "build": {
     "command": "worker-build --emscripten --release",
     "cwd": ".",

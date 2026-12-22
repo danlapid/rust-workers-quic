@@ -3,7 +3,7 @@
   "name": "rust-workers-quic-quiche",
   "main": "build/index.js",
   "compatibility_date": "2026-12-16",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["udp_egress", "experimental"],
   "build": {
     "command": "bash ../../scripts/build-quiche-worker.sh",
     "watch_dir": ["src", "Cargo.toml", ".cargo"]

@@ -679,7 +679,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "wasm-bindgen",
- "web-sys",
+ "wasm-bindgen-futures",
  "worker",
 ]
 

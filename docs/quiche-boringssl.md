@@ -1,13 +1,13 @@
 # quiche + BoringSSL on `wasm32-unknown-emscripten`
 
-Both the production Cloudflare Worker (`workers/quiche-h3`) and the Node.js outbound client demo
-(`demos/quiche`) compile Cloudflare's `quiche` and its bundled **BoringSSL** (`boring-sys`)
-straight from crates.io to `wasm32-unknown-emscripten` with **zero source patches**.
+`workers/quiche-h3` compiles Cloudflare's `quiche` and its bundled **BoringSSL** (`boring-sys`)
+straight from crates.io to `wasm32-unknown-emscripten` with **zero source patches** and drives both
+inbound and outbound HTTP/3 over standard `tokio::net::UdpSocket` (`node:dgram`).
 
 ## Build configuration
 
-`scripts/emscripten-env.sh` supplies the pieces that `boring-sys`'s build script does not infer
-automatically:
+`scripts/emscripten-env.sh` and `scripts/build-quiche-worker.sh` supply the pieces that
+`boring-sys`'s build script does not infer automatically:
 
 - `cmake/boringssl-emscripten.cmake` sets `OPENSSL_NO_ASM=ON` and includes Emscripten's standard
   CMake toolchain file.
@@ -25,14 +25,15 @@ Emscripten's clang defaults to hidden symbol visibility, and BoringSSL's `OPENSS
 expands to empty on Emscripten. Without `-fvisibility=default`, `libclang` reports BoringSSL
 symbols as hidden and `bindgen` omits them.
 
-## Production Worker architecture (`workers/quiche-h3`)
+## Worker architecture (`workers/quiche-h3`)
 
-`quiche` is sans-I/O, making it a natural fit for Workers' inbound UDP `connect()` API:
-
-- Each incoming client `(IP, port)` UDP flow triggers `#[event(connect(udp))]`.
-- `workers/quiche-h3/src/udp.rs` wraps `worker_sys::Socket` in a cancel-safe datagram reader/writer
-  that handles both raw `Uint8Array` chunks (`workerd >= 2026-12-16`) and `Datagram` objects.
-- `workers/quiche-h3/src/tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` secrets (or an ephemeral
-  `rcgen` self-signed cert in dev) to Emscripten's in-memory `/tmp` filesystem for BoringSSL.
-- QUIC UDP payloads are capped to **1,200 bytes** (`discover_pmtu(false)`) so Spectrum UDP never
-  drops fragmented packets.
+- **Inbound HTTP/3 (`connect_udp`):** binds a standard `tokio::net::UdpSocket` (backed by
+  `node:dgram` via Emscripten `-sNODERAWSOCKETS`) on the ambient Tokio event loop and routes each
+  incoming client `(IP, port)` UDP flow into it via `Socket::from(socket).handle_as_node_connection()`.
+  A standard `quiche` server loop demultiplexes active peers by 16-byte connection ID (`LOCAL_CONN_ID_LEN = 16`).
+- **Outbound HTTP/3 (`GET /client`):** binds an ephemeral `tokio::net::UdpSocket::bind("0.0.0.0:0")`,
+  connects to the target peer over `node:dgram` (`udp_egress`), and drives `quiche::connect` +
+  `quiche::h3::Connection`.
+- **TLS & MTU:** `workers/quiche-h3/src/tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` secrets (or an
+  ephemeral `rcgen` self-signed cert in dev) to Emscripten's in-memory `/tmp` filesystem for
+  BoringSSL. QUIC UDP payloads are capped to **1,200 bytes** (`discover_pmtu(false)`).

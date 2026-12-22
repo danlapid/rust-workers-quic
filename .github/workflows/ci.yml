@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  workers-and-demos:
-    name: build + test Workers (quinn & quiche) and Node demos (macOS)
+  workers:
+    name: build + test HTTP/3 Workers (quinn & quiche over node:dgram)
     runs-on: macos-14
     timeout-minutes: 60
 
@@ -46,22 +46,10 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: rwq-cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'workers/**/Cargo.lock', 'rust-toolchain.toml') }}
+          key: rwq-cargo-${{ runner.os }}-${{ hashFiles('workers/**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Setup (worker-build, wrangler, Emscripten cache)
         run: bash scripts/setup.sh
 
       - name: Test quinn & quiche HTTP/3 Workers via wrangler dev + HTTP/3 curl
         run: bash scripts/test-worker-h3.sh both
-
-      - name: Run Node.js quinn outbound HTTP/3 demo
-        run: |
-          set -o pipefail
-          bash scripts/run-quinn_h3.sh 2>&1 | tee run-quinn.log
-          grep -q 'QUIC-H3-ON-EMSCRIPTEN-OK' run-quinn.log
-
-      - name: Run Node.js quiche outbound HTTP/3 demo
-        run: |
-          set -o pipefail
-          bash scripts/run-quiche.sh 2>&1 | tee run-quiche.log
-          grep -q 'QUIC-H3-QUICHE-ON-EMSCRIPTEN-OK' run-quiche.log

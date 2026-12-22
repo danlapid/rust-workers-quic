@@ -14,22 +14,20 @@ path = "src/main.rs"
 [dependencies]
 worker = { version = "0.9.0", features = ["experimental_tokio"] }
 wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
-web-sys = { version = "0.3.107", features = [
-    "ReadableStream",
-    "ReadableStreamDefaultReader",
-    "WritableStream",
-    "WritableStreamDefaultWriter",
-] }
 
 tokio = { version = "1", default-features = false, features = [
     "rt",
     "macros",
+    "net",
     "sync",
     "time",
 ] }
 
-quiche = "0.30.1"
+# Pin 0.29.3 until quiche 0.30.x drops its temporary libc < 0.2.190 cap
+# that conflicts with mio 1.2.6's Emscripten epoll bindings for tokio::net::UdpSocket.
+quiche = "=0.29.3"
 rcgen = { version = "0.14", default-features = false, features = [
     "crypto",
     "ring",
@@ -47,4 +45,5 @@ opt-level = "s"
 [patch.crates-io]
 tokio = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
 tokio-macros = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
+mio = { git = "https://github.com/tokio-rs/mio" }
 ring = { git = "https://github.com/guybedford/ring", branch = "emscripten" }
