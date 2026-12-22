@@ -816,8 +816,6 @@ dependencies = [
  "js-sys",
  "quiche",
  "rcgen",
- "serde",
- "serde_json",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
