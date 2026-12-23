@@ -32,6 +32,6 @@ symbols as hidden and `bindgen` omits them.
 - A ~20-line `#[cfg(target_os = "emscripten")]` `connect_udp` shim spawns `run_server(0.0.0.0:0)`
   once on the ambient Tokio loop (claiming the declared UDP listener port via `node:dgram`) and
   delegates each inbound UDP flow via `Socket::from(socket).handle_as_node_connection()`.
-- `tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` (or an ephemeral `rcgen` self-signed cert) to
-  `/tmp` (Emscripten's in-memory FS on Workers) for BoringSSL, and caps QUIC UDP payloads to
-  **1,200 bytes** (`discover_pmtu(false)`).
+- `tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` (or an ephemeral ECDSA P-256 cert generated
+  directly via `boring`) to `/tmp` (Emscripten's in-memory FS on Workers) for BoringSSL, and caps
+  QUIC UDP payloads to **1,200 bytes** (`discover_pmtu(false)`).
