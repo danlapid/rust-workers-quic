@@ -1,0 +1,1121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MoQ Studio · Media over QUIC on Cloudflare Workers</title>
+<style>
+  :root {
+    --bg: #080a0f;
+    --panel: rgba(17, 21, 32, 0.84);
+    --panel-solid: #111520;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-hi: rgba(246, 130, 31, 0.45);
+    --text: #eef2ff;
+    --muted: #8b95b0;
+    --orange: #f6821f;
+    --orange-soft: rgba(246, 130, 31, 0.16);
+    --cyan: #22d3ee;
+    --cyan-soft: rgba(34, 211, 238, 0.16);
+    --green: #34d399;
+    --red: #f87171;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: radial-gradient(1200px 600px at 15% -10%, rgba(246, 130, 31, 0.12), transparent 60%),
+                radial-gradient(900px 500px at 90% 0%, rgba(34, 211, 238, 0.09), transparent 55%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 18px 20px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    backdrop-filter: blur(12px);
+  }
+  .brand {
+    display: flex; align-items: center; gap: 12px;
+  }
+  .logo {
+    width: 36px; height: 36px; border-radius: 10px;
+    background: linear-gradient(135deg, var(--orange), #ff4d4d 60%, var(--cyan));
+    display: grid; place-items: center;
+    font-weight: 800; font-size: 16px; color: #080a0f;
+    box-shadow: 0 0 24px rgba(246, 130, 31, 0.35);
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: -0.02em; }
+  .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+  .conn-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  }
+  .conn-bar input {
+    background: rgba(8, 10, 15, 0.8);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    width: 260px;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 5px 10px; border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(255,255,255,0.03);
+    color: var(--muted);
+  }
+  .pill .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--muted);
+  }
+  .pill.live { color: var(--green); border-color: rgba(52, 211, 153, 0.35); background: rgba(52, 211, 153, 0.08); }
+  .pill.live .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .pill.err { color: var(--red); border-color: rgba(248, 113, 113, 0.4); }
+  .pill.err .dot { background: var(--red); }
+
+  button {
+    font-family: var(--sans);
+    font-size: 12.5px; font-weight: 600;
+    padding: 8px 13px; border-radius: 8px;
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text);
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.1); border-color: rgba(255,255,255,0.2); }
+  button.primary {
+    background: linear-gradient(135deg, var(--orange), #ea580c);
+    border-color: transparent; color: #0a0c10;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.cyan {
+    background: var(--cyan-soft); border-color: rgba(34, 211, 238, 0.38); color: var(--cyan);
+  }
+  button.danger {
+    background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.4); color: var(--red);
+  }
+  button.active {
+    background: var(--orange-soft); border-color: var(--border-hi); color: var(--orange);
+  }
+
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 960px) { .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 13px;
+  }
+  .kpi .label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi .val { font-family: var(--mono); font-size: 19px; font-weight: 700; margin-top: 3px; }
+  .kpi .val.orange { color: var(--orange); }
+  .kpi .val.cyan { color: var(--cyan); }
+  .kpi .val.green { color: var(--green); }
+
+  .main-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.75fr) minmax(320px, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1020px) { .main-grid { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    backdrop-filter: blur(12px);
+  }
+  .card-hd {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px; font-weight: 600;
+  }
+  .card-hd .sub { color: var(--muted); font-family: var(--mono); font-weight: 400; font-size: 11px; }
+
+  .stage-wrap {
+    position: relative;
+    aspect-ratio: 16 / 9;
+    background: #040508;
+    overflow: hidden;
+    user-select: none;
+  }
+  #playerCanvas {
+    width: 100%; height: 100%; display: block;
+    image-rendering: auto;
+  }
+  #overlayCanvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    pointer-events: none;
+  }
+  .stage-hud {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: center;
+    pointer-events: none;
+  }
+  .badge {
+    background: rgba(8, 10, 15, 0.78);
+    border: 1px solid rgba(255,255,255,0.12);
+    backdrop-filter: blur(8px);
+    padding: 4px 9px; border-radius: 7px;
+    font-family: var(--mono); font-size: 11px;
+  }
+  .badge.live-tag { color: #ff6b6b; border-color: rgba(255, 107, 107, 0.45); }
+  .stage-bottom {
+    position: absolute; bottom: 10px; left: 10px; right: 10px;
+    display: flex; justify-content: space-between; align-items: flex-end; gap: 10px;
+  }
+  .reactions {
+    display: flex; gap: 5px;
+    background: rgba(8, 10, 15, 0.72);
+    border: 1px solid var(--border);
+    padding: 4px; border-radius: 10px;
+    backdrop-filter: blur(8px);
+  }
+  .reactions button {
+    padding: 4px 8px; font-size: 15px; border: none; background: transparent;
+  }
+  .reactions button:hover { transform: scale(1.2); background: rgba(255,255,255,0.08); }
+
+  #audioWave {
+    width: 170px; height: 34px;
+    background: rgba(8, 10, 15, 0.72);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+
+  .controls {
+    padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .ctrl-row {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  }
+  .ctrl-group {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 12px; color: var(--muted);
+  }
+  .ctrl-group input[type=range] { accent-color: var(--orange); width: 110px; }
+
+  .pub-panel {
+    margin-top: 14px;
+  }
+  .pub-body {
+    padding: 12px 14px;
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .draw-wrap {
+    display: none;
+    position: relative;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid var(--border-hi);
+    background: #06080e;
+  }
+  .draw-wrap.open { display: block; }
+  #drawCanvas {
+    width: 100%; height: 220px; display: block; cursor: crosshair; touch-action: none;
+  }
+
+  .side-col { display: flex; flex-direction: column; gap: 14px; }
+  .bcast-list { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .bcast-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 11px; border-radius: 10px;
+    border: 1px solid var(--border);
+    background: rgba(255,255,255,0.02);
+    cursor: pointer; transition: all 0.14s ease;
+  }
+  .bcast-item:hover { border-color: rgba(255,255,255,0.2); background: rgba(255,255,255,0.04); }
+  .bcast-item.selected { border-color: var(--border-hi); background: var(--orange-soft); }
+  .bcast-item .title { font-size: 12.5px; font-weight: 600; }
+  .bcast-item .meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+
+  .waterfall {
+    padding: 10px 12px;
+    height: 175px;
+    display: flex; flex-direction: column; gap: 4px;
+    overflow: hidden;
+    font-family: var(--mono); font-size: 10.5px;
+  }
+  .wf-row {
+    display: grid; grid-template-columns: 74px 1fr 56px; align-items: center; gap: 8px;
+  }
+  .wf-bar-bg {
+    height: 11px; background: rgba(255,255,255,0.04); border-radius: 4px; overflow: hidden;
+  }
+  .wf-bar {
+    height: 100%; border-radius: 4px;
+    animation: slideIn 0.22s ease-out;
+  }
+  .wf-bar.video { background: linear-gradient(90deg, var(--orange), #fbbf24); }
+  .wf-bar.audio { background: linear-gradient(90deg, var(--cyan), #38bdf8); }
+  @keyframes slideIn { from { transform: scaleX(0.1); transform-origin: left; } to { transform: scaleX(1); } }
+
+  .wire-log {
+    height: 175px;
+    overflow-y: auto;
+    padding: 8px 12px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .wire-log .tx { color: var(--cyan); }
+  .wire-log .rx { color: var(--orange); }
+  .wire-log .sys { color: var(--green); }
+  .wire-log .err { color: var(--red); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <div class="logo">M</div>
+      <div>
+        <h1>MoQ Studio · Media over QUIC on Cloudflare Workers</h1>
+        <p>100% Rust Wasm (`quinn` + `h3-webtransport` + `node:dgram`) · Independent QUIC Uni-Streams per MoQ Group + QUIC Datagrams</p>
+      </div>
+    </div>
+    <div class="conn-bar">
+      <input id="wtUrl" type="text" spellcheck="false" />
+      <button id="connectBtn" class="primary">Connect</button>
+      <span id="statusPill" class="pill"><span class="dot"></span><span id="statusText">Disconnected</span></span>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="label">QUIC RTT (Datagram)</div><div class="val cyan" id="kRtt">-- ms</div></div>
+    <div class="kpi"><div class="label">Render FPS</div><div class="val orange" id="kFps">0.0</div></div>
+    <div class="kpi"><div class="label">Live Bitrate</div><div class="val" id="kBps">0 kbps</div></div>
+    <div class="kpi"><div class="label">MoQ Groups Rx</div><div class="val green" id="kGroups">0</div></div>
+    <div class="kpi"><div class="label">Skipped / Dropped</div><div class="val" id="kDropped">0</div></div>
+    <div class="kpi"><div class="label">Live Viewers</div><div class="val" id="kViewers">0</div></div>
+  </section>
+
+  <div class="main-grid">
+    <div>
+      <div class="card">
+        <div class="card-hd">
+          <span>Live MoQ Player · <span id="activeBcastLabel" style="color:var(--orange)">worker/aurora</span></span>
+          <span class="sub" id="codecInfo">waiting for MoQ stream…</span>
+        </div>
+        <div class="stage-wrap" id="stageWrap">
+          <canvas id="playerCanvas" width="640" height="360"></canvas>
+          <canvas id="overlayCanvas" width="640" height="360"></canvas>
+          <div class="stage-hud">
+            <span class="badge live-tag" id="liveBadge">● OFFLINE</span>
+            <span class="badge" id="groupBadge">Group #0 · Obj #0</span>
+          </div>
+          <div class="stage-bottom">
+            <div class="reactions" title="Send live reaction over unreliable QUIC Datagram">
+              <button data-emoji="⚡">⚡</button>
+              <button data-emoji="🔥">🔥</button>
+              <button data-emoji="🚀">🚀</button>
+              <button data-emoji="🦀">🦀</button>
+              <button data-emoji="🌊">🌊</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <canvas id="audioWave" width="170" height="34"></canvas>
+              <button id="audioBtn" class="cyan">🔇 Enable MoQ Audio</button>
+            </div>
+          </div>
+        </div>
+        <div class="controls" id="synthControls">
+          <div class="ctrl-row">
+            <div class="ctrl-group">
+              <span>Palette</span>
+              <button class="pal-btn active" data-pal="0">Solar</button>
+              <button class="pal-btn" data-pal="1">Emerald</button>
+              <button class="pal-btn" data-pal="2">Synthwave</button>
+              <button class="pal-btn" data-pal="3">Thermal</button>
+            </div>
+            <div class="ctrl-group">
+              <span>Audio Scale</span>
+              <button class="scale-btn active" data-scale="0">A Minor</button>
+              <button class="scale-btn" data-scale="1">G Maj7</button>
+              <button class="scale-btn" data-scale="2">D Dorian</button>
+            </div>
+          </div>
+          <div class="ctrl-row">
+            <div class="ctrl-group">
+              <span>Speed <strong id="speedVal" style="color:var(--text)">1.0x</strong></span>
+              <input id="speedSlider" type="range" min="0.2" max="3.0" step="0.1" value="1.0" />
+            </div>
+            <div class="ctrl-group">
+              <span>Simulate Group Loss <strong id="dropVal" style="color:var(--orange)">0%</strong></span>
+              <input id="dropSlider" type="range" min="0" max="50" step="5" value="0" />
+            </div>
+            <span style="font-size:11px;color:var(--muted)">Try 30% loss: MoQ drops entire stale GOPs without stalling the next QUIC stream!</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card pub-panel">
+        <div class="card-hd">
+          <span>Go Live · Publish a Browser MoQ Broadcast into the Worker Relay</span>
+          <span class="sub" id="pubStatus">Idle · open a 2nd tab to watch yourself live!</span>
+        </div>
+        <div class="pub-body">
+          <div class="ctrl-row">
+            <input id="pubName" type="text" value="live/studio-1" style="background:#080a0f;border:1px solid var(--border);color:var(--text);font-family:var(--mono);font-size:12px;padding:7px 10px;border-radius:8px;width:165px;" />
+            <button id="pubDrawBtn" class="cyan">🎨 Go Live: Neon Draw Pad</button>
+            <button id="pubCamBtn">📷 Go Live: Webcam</button>
+            <button id="pubScreenBtn">🖥️ Go Live: Screen</button>
+            <button id="pubStopBtn" class="danger" style="display:none">⏹ Stop Broadcast</button>
+          </div>
+          <div class="draw-wrap" id="drawWrap">
+            <canvas id="drawCanvas" width="640" height="360"></canvas>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="side-col">
+      <div class="card">
+        <div class="card-hd">
+          <span>Active MoQ Broadcasts (`ANNOUNCE`)</span>
+          <span class="sub" id="bcastCount">0 live</span>
+        </div>
+        <div class="bcast-list" id="bcastList">
+          <div style="padding:14px;text-align:center;color:var(--muted);font-size:12px">Connect to see live broadcasts</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>QUIC Uni-Stream Waterfall</span>
+          <span class="sub">1 stream = 1 MoQ Group</span>
+        </div>
+        <div class="waterfall" id="waterfall"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hd">
+          <span>MoQ Wire Protocol Inspector</span>
+          <span class="sub">Bidi Control Stream</span>
+        </div>
+        <div class="wire-log" id="wireLog"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  const playerCanvas = $("playerCanvas");
+  const pCtx = playerCanvas.getContext("2d");
+  const overlayCanvas = $("overlayCanvas");
+  const oCtx = overlayCanvas.getContext("2d");
+  const waveCanvas = $("audioWave");
+  const wCtx = waveCanvas.getContext("2d");
+  const drawCanvas = $("drawCanvas");
+  const dCtx = drawCanvas.getContext("2d");
+
+  let wt = null;
+  let ctrlWriter = null;
+  let certMeta = null;
+  let subIdCounter = 1;
+  let activeSubIds = [];
+  let activeBroadcast = "worker/aurora";
+  let broadcasts = [];
+  let mySessionId = 0;
+
+  // Telemetry state
+  let frameCount = 0;
+  let bytesSinceTick = 0;
+  let groupsRx = 0;
+  let droppedGroups = 0;
+  let lastGroupByTrack = new Map();
+  let pingSeq = 1;
+  let pingTimer = null;
+  let rttMs = null;
+
+  // Audio playback state (Web Audio API)
+  let audioCtx = null;
+  let audioEnabled = false;
+  let nextAudioTime = 0;
+  let lastPcm = new Float32Array(128);
+
+  // Floating reactions & remote cursors (QUIC Datagrams!)
+  const floaters = [];
+  const cursors = new Map();
+  const myColor = ["#f6821f", "#22d3ee", "#a78bfa", "#34d399", "#fb7185"][Math.floor(Math.random() * 5)];
+
+  // Publisher state
+  let pubTimer = null;
+  let pubMediaStream = null;
+  let pubVideoEl = null;
+  let pubGroupId = 1;
+  let pubBroadcastName = null;
+  let pubMode = null;
+
+  // Small offscreen canvas for smooth RGB565 upscaling
+  const offCanvas = document.createElement("canvas");
+  let offCtx = offCanvas.getContext("2d");
+  let offImg = null;
+
+  function logWire(dir, text) {
+    const el = $("wireLog");
+    const row = document.createElement("div");
+    const ts = new Date().toISOString().slice(11, 23);
+    row.innerHTML = `<span style="opacity:.45">${ts}</span> <span class="${dir}">${dir.toUpperCase()}</span> ${text}`;
+    el.appendChild(row);
+    while (el.children.length > 80) el.removeChild(el.firstChild);
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function setStatus(state, text) {
+    const pill = $("statusPill");
+    pill.className = "pill " + (state === "live" ? "live" : state === "err" ? "err" : "");
+    $("statusText").textContent = text;
+    $("liveBadge").textContent = state === "live" ? "● LIVE · QUIC / WebTransport" : "● OFFLINE";
+    $("connectBtn").textContent = state === "live" ? "Disconnect" : "Connect";
+  }
+
+  function addWaterfall(track, groupId, bytes, objs) {
+    const wf = $("waterfall");
+    const row = document.createElement("div");
+    row.className = "wf-row";
+    const pct = Math.min(100, Math.max(8, Math.round((bytes / 110000) * 100)));
+    row.innerHTML = `
+      <span style="color:${track === "audio" ? "var(--cyan)" : "var(--orange)"}">${track} #${groupId}</span>
+      <div class="wf-bar-bg"><div class="wf-bar ${track}" style="width:${pct}%"></div></div>
+      <span style="text-align:right;color:var(--muted)">${(bytes / 1024).toFixed(1)}KB</span>
+    `;
+    wf.prepend(row);
+    while (wf.children.length > 9) wf.removeChild(wf.lastChild);
+  }
+
+  function renderBroadcastList() {
+    const el = $("bcastList");
+    $("bcastCount").textContent = `${broadcasts.length} live`;
+    el.innerHTML = "";
+    for (const b of broadcasts) {
+      const item = document.createElement("div");
+      item.className = "bcast-item" + (b.name === activeBroadcast ? " selected" : "");
+      const trackTags = b.tracks.map(t => `${t.name}:${t.codec}`).join(" · ");
+      item.innerHTML = `
+        <div>
+          <div class="title">${b.title || b.name}</div>
+          <div class="meta">${b.name} · ${trackTags}</div>
+        </div>
+        <span class="pill" style="font-size:10px">${b.source === "worker-synth" ? "🦀 Worker" : "🌐 Browser"}</span>
+      `;
+      item.onclick = () => subscribeToBroadcast(b.name);
+      el.appendChild(item);
+    }
+    $("synthControls").style.display = activeBroadcast === "worker/aurora" ? "flex" : "none";
+  }
+
+  async function sendCtrl(msg) {
+    if (!ctrlWriter) return;
+    const body = encoder.encode(JSON.stringify(msg));
+    const frame = new Uint8Array(4 + body.length);
+    new DataView(frame.buffer).setUint32(0, body.length, false);
+    frame.set(body, 4);
+    await ctrlWriter.write(frame);
+    logWire("tx", `${msg.type} ${JSON.stringify(msg).slice(0, 120)}`);
+  }
+
+  async function readControlLoop(readable) {
+    const reader = readable.getReader();
+    let buf = new Uint8Array(0);
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const merged = new Uint8Array(buf.length + value.length);
+      merged.set(buf);
+      merged.set(value, buf.length);
+      buf = merged;
+      while (buf.length >= 4) {
+        const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+        if (buf.length < 4 + len) break;
+        const jsonBytes = buf.slice(4, 4 + len);
+        buf = buf.slice(4 + len);
+        const msg = JSON.parse(decoder.decode(jsonBytes));
+        handleControlMsg(msg);
+      }
+    }
+  }
+
+  function handleControlMsg(msg) {
+    if (msg.type !== "STATS") {
+      logWire("rx", `${msg.type} ${JSON.stringify(msg).slice(0, 130)}`);
+    }
+    switch (msg.type) {
+      case "SERVER_SETUP":
+        mySessionId = msg.session_id;
+        broadcasts = msg.broadcasts || [];
+        renderBroadcastList();
+        subscribeToBroadcast("worker/aurora");
+        break;
+      case "ANNOUNCE":
+        broadcasts = broadcasts.filter(b => b.name !== msg.broadcast.name);
+        broadcasts.push(msg.broadcast);
+        renderBroadcastList();
+        break;
+      case "UNANNOUNCE":
+        broadcasts = broadcasts.filter(b => b.name !== msg.name);
+        if (activeBroadcast === msg.name) subscribeToBroadcast("worker/aurora");
+        renderBroadcastList();
+        break;
+      case "STATS":
+        $("kViewers").textContent = String(msg.viewers);
+        break;
+    }
+  }
+
+  async function subscribeToBroadcast(name) {
+    activeBroadcast = name;
+    $("activeBcastLabel").textContent = name;
+    lastGroupByTrack.clear();
+    renderBroadcastList();
+
+    for (const sid of activeSubIds) {
+      await sendCtrl({ type: "UNSUBSCRIBE", subscribe_id: sid });
+    }
+    activeSubIds = [];
+
+    const info = broadcasts.find(b => b.name === name);
+    if (!info) return;
+    $("codecInfo").textContent = info.tracks.map(t => `${t.name} (${t.codec})`).join(" + ");
+    for (const track of info.tracks) {
+      const sid = subIdCounter++;
+      activeSubIds.push(sid);
+      await sendCtrl({ type: "SUBSCRIBE", subscribe_id: sid, broadcast: name, track: track.name });
+    }
+  }
+
+  async function acceptUniLoop(transport) {
+    const reader = transport.incomingUnidirectionalStreams.getReader();
+    while (true) {
+      const { value: stream, done } = await reader.read();
+      if (done) break;
+      handleUniGroupStream(stream).catch(() => {});
+    }
+  }
+
+  async function handleUniGroupStream(readable) {
+    const reader = readable.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    if (total < 4) return;
+    bytesSinceTick += total;
+
+    const full = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) { full.set(c, offset); offset += c.byteLength; }
+
+    const dv = new DataView(full.buffer);
+    const hdrLen = dv.getUint16(0, false);
+    const hdr = JSON.parse(decoder.decode(full.subarray(2, 2 + hdrLen)));
+    if (hdr.broadcast !== activeBroadcast) return;
+
+    groupsRx++;
+    $("kGroups").textContent = String(groupsRx);
+
+    const prev = lastGroupByTrack.get(hdr.track);
+    if (prev !== undefined && hdr.group_id > prev + 1) {
+      droppedGroups += (hdr.group_id - prev - 1);
+      $("kDropped").textContent = String(droppedGroups);
+    }
+    // Live-edge: ignore stale out-of-order groups that arrived after a newer group
+    if (prev !== undefined && hdr.group_id < prev) {
+      droppedGroups++;
+      $("kDropped").textContent = String(droppedGroups);
+      return;
+    }
+    lastGroupByTrack.set(hdr.track, hdr.group_id);
+
+    let pos = 2 + hdrLen;
+    const objects = [];
+    while (pos + 17 <= full.length) {
+      const objId = dv.getUint32(pos, false);
+      const flags = full[pos + 12];
+      const payloadLen = dv.getUint32(pos + 13, false);
+      pos += 17;
+      if (pos + payloadLen > full.length) break;
+      objects.push({ objId, flags, payload: full.subarray(pos, pos + payloadLen) });
+      pos += payloadLen;
+    }
+
+    addWaterfall(hdr.track, hdr.group_id, total, objects.length);
+
+    if (hdr.track === "video") {
+      playVideoGroup(hdr, objects);
+    } else if (hdr.track === "audio") {
+      playAudioGroup(hdr, objects);
+    }
+  }
+
+  function playVideoGroup(hdr, objects) {
+    const fps = hdr.codec === "plasma-rgb565" ? 20 : 12;
+    const stepMs = 1000 / fps;
+    objects.forEach((obj, i) => {
+      setTimeout(() => {
+        if (hdr.broadcast !== activeBroadcast) return;
+        $("groupBadge").textContent = `Group #${hdr.group_id} · Obj #${obj.objId}${obj.flags & 1 ? " (KEY)" : ""}`;
+        frameCount++;
+        if (hdr.codec === "plasma-rgb565") {
+          drawRgb565(obj.payload, hdr.width || 96, hdr.height || 54);
+        } else {
+          drawEncodedImage(obj.payload, hdr.codec === "jpeg" ? "image/jpeg" : "image/webp");
+        }
+      }, i * stepMs);
+    });
+  }
+
+  function drawRgb565(bytes, w, h) {
+    if (offCanvas.width !== w || offCanvas.height !== h) {
+      offCanvas.width = w;
+      offCanvas.height = h;
+      offImg = offCtx.createImageData(w, h);
+    }
+    const rgba = offImg.data;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const n = Math.min(w * h, bytes.byteLength >> 1);
+    for (let i = 0; i < n; i++) {
+      const px = dv.getUint16(i * 2, true);
+      const o = i * 4;
+      rgba[o]     = ((px >> 11) & 0x1f) * 255 / 31;
+      rgba[o + 1] = ((px >> 5) & 0x3f) * 255 / 63;
+      rgba[o + 2] = (px & 0x1f) * 255 / 31;
+      rgba[o + 3] = 255;
+    }
+    offCtx.putImageData(offImg, 0, 0);
+    pCtx.imageSmoothingEnabled = true;
+    pCtx.drawImage(offCanvas, 0, 0, playerCanvas.width, playerCanvas.height);
+  }
+
+  function drawEncodedImage(bytes, mime) {
+    const blob = new Blob([bytes], { type: mime });
+    createImageBitmap(blob).then((bmp) => {
+      pCtx.drawImage(bmp, 0, 0, playerCanvas.width, playerCanvas.height);
+      bmp.close();
+    }).catch(() => {});
+  }
+
+  function playAudioGroup(hdr, objects) {
+    const sr = hdr.sample_rate || 24000;
+    for (const obj of objects) {
+      const count = obj.payload.byteLength >> 1;
+      const dv = new DataView(obj.payload.buffer, obj.payload.byteOffset, obj.payload.byteLength);
+      const floats = new Float32Array(count);
+      for (let i = 0; i < count; i++) floats[i] = dv.getInt16(i * 2, true) / 32768;
+      lastPcm = floats;
+
+      if (!audioEnabled || !audioCtx) continue;
+      const ab = audioCtx.createBuffer(1, count, sr);
+      ab.copyToChannel(floats, 0);
+      const src = audioCtx.createBufferSource();
+      src.buffer = ab;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (nextAudioTime < now + 0.01 || nextAudioTime > now + 0.4) {
+        nextAudioTime = now + 0.04;
+      }
+      src.start(nextAudioTime);
+      nextAudioTime += ab.duration;
+    }
+  }
+
+  // QUIC Datagrams: RTT Ping/Pong + live reactions & multiplayer cursors
+  async function sendDatagram(obj) {
+    if (!wt) return;
+    try {
+      const w = wt.datagrams.writable.getWriter();
+      await w.write(encoder.encode(JSON.stringify(obj)));
+      w.releaseLock();
+    } catch {}
+  }
+
+  async function readDatagramsLoop(transport) {
+    const reader = transport.datagrams.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      try {
+        const msg = JSON.parse(decoder.decode(value));
+        if (msg.t === "pong") {
+          rttMs = performance.now() - msg.client_ms;
+          $("kRtt").textContent = `${rttMs.toFixed(1)} ms`;
+        } else if (msg.t === "react" && msg.broadcast === activeBroadcast) {
+          spawnFloater(msg.emoji, msg.x, msg.y);
+        } else if (msg.t === "cursor" && msg.broadcast === activeBroadcast) {
+          cursors.set(msg.sender, { x: msg.x, y: msg.y, color: msg.color, ts: performance.now() });
+        }
+      } catch {}
+    }
+  }
+
+  function spawnFloater(emoji, x, y) {
+    floaters.push({ emoji, x: x * overlayCanvas.width, y: y * overlayCanvas.height, vy: -1.4 - Math.random(), alpha: 1 });
+  }
+
+  // 60fps overlay + audio waveform renderer
+  function animLoop() {
+    oCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+    const now = performance.now();
+    for (let i = floaters.length - 1; i >= 0; i--) {
+      const f = floaters[i];
+      f.y += f.vy;
+      f.alpha -= 0.014;
+      if (f.alpha <= 0) { floaters.splice(i, 1); continue; }
+      oCtx.globalAlpha = f.alpha;
+      oCtx.font = "26px sans-serif";
+      oCtx.fillText(f.emoji, f.x, f.y);
+    }
+    oCtx.globalAlpha = 1;
+    for (const [id, c] of cursors) {
+      if (now - c.ts > 2000) { cursors.delete(id); continue; }
+      const cx = c.x * overlayCanvas.width, cy = c.y * overlayCanvas.height;
+      oCtx.beginPath();
+      oCtx.arc(cx, cy, 6, 0, Math.PI * 2);
+      oCtx.fillStyle = c.color;
+      oCtx.fill();
+      oCtx.font = "10px monospace";
+      oCtx.fillText(id, cx + 9, cy + 3);
+    }
+
+    // Audio waveform
+    wCtx.clearRect(0, 0, waveCanvas.width, waveCanvas.height);
+    wCtx.strokeStyle = audioEnabled ? "#22d3ee" : "#4b5563";
+    wCtx.lineWidth = 1.6;
+    wCtx.beginPath();
+    const step = Math.max(1, Math.floor(lastPcm.length / waveCanvas.width));
+    for (let x = 0; x < waveCanvas.width; x++) {
+      const v = lastPcm[Math.min(lastPcm.length - 1, x * step)] || 0;
+      const y = waveCanvas.height / 2 + v * (waveCanvas.height * 1.4);
+      if (x === 0) wCtx.moveTo(x, y); else wCtx.lineTo(x, y);
+    }
+    wCtx.stroke();
+    requestAnimationFrame(animLoop);
+  }
+  requestAnimationFrame(animLoop);
+
+  // Telemetry tick (1s)
+  setInterval(() => {
+    $("kFps").textContent = frameCount.toFixed(1);
+    $("kBps").textContent = `${Math.round((bytesSinceTick * 8) / 1000)} kbps`;
+    frameCount = 0;
+    bytesSinceTick = 0;
+  }, 1000);
+
+  // Connect / Disconnect
+  async function connect() {
+    if (wt) {
+      disconnect();
+      return;
+    }
+    if (typeof WebTransport === "undefined") {
+      setStatus("err", "Browser lacks WebTransport");
+      logWire("err", "WebTransport API not available in this browser (use Chrome/Edge/Firefox).");
+      return;
+    }
+    const url = $("wtUrl").value.trim();
+    setStatus("connecting", "Connecting…");
+    logWire("sys", `Dialing WebTransport ${url}…`);
+
+    try {
+      const opts = {};
+      if (certMeta && certMeta.self_signed && certMeta.cert_hash_b64) {
+        const raw = Uint8Array.from(atob(certMeta.cert_hash_b64), c => c.charCodeAt(0));
+        opts.serverCertificateHashes = [{ algorithm: "sha-256", value: raw }];
+        logWire("sys", `Using 10-day ECDSA serverCertificateHashes (${certMeta.cert_hash_hex.slice(0, 23)}…)`);
+      }
+      wt = new WebTransport(url, opts);
+      await wt.ready;
+      setStatus("live", "Connected (QUIC/H3)");
+      logWire("sys", "WebTransport session ready over HTTP/3!");
+
+      const ctrlBi = await wt.createBidirectionalStream();
+      ctrlWriter = ctrlBi.writable.getWriter();
+      readControlLoop(ctrlBi.readable).catch(() => {});
+      acceptUniLoop(wt).catch(() => {});
+      readDatagramsLoop(wt).catch(() => {});
+
+      await sendCtrl({ type: "CLIENT_SETUP", client_name: "moq-studio-web" });
+
+      pingTimer = setInterval(() => {
+        sendDatagram({ t: "ping", seq: pingSeq++, client_ms: performance.now() });
+      }, 1000);
+
+      wt.closed.then(() => disconnect()).catch(() => disconnect());
+    } catch (e) {
+      setStatus("err", "Connection failed");
+      logWire("err", String(e));
+      wt = null;
+    }
+  }
+
+  function disconnect() {
+    stopPublishing();
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (wt) { try { wt.close(); } catch {} wt = null; }
+    ctrlWriter = null;
+    activeSubIds = [];
+    setStatus("off", "Disconnected");
+  }
+
+  // Publisher: Neon Draw Pad / Webcam / Screen Share -> MoQ Groups over QUIC Uni-Streams!
+  let drawing = false;
+  let lastPt = null;
+  let hue = 25;
+  function clearDrawPad() {
+    dCtx.fillStyle = "#070910";
+    dCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+    dCtx.fillStyle = "rgba(255,255,255,0.22)";
+    dCtx.font = "16px monospace";
+    dCtx.fillText("Draw here — streamed live as MoQ Groups over QUIC!", 24, 34);
+  }
+  drawCanvas.addEventListener("pointerdown", (e) => { drawing = true; lastPt = canvasPt(e); });
+  drawCanvas.addEventListener("pointerup", () => { drawing = false; lastPt = null; });
+  drawCanvas.addEventListener("pointerleave", () => { drawing = false; lastPt = null; });
+  drawCanvas.addEventListener("pointermove", (e) => {
+    if (!drawing) return;
+    const pt = canvasPt(e);
+    hue = (hue + 2) % 360;
+    dCtx.strokeStyle = `hsl(${hue}, 95%, 60%)`;
+    dCtx.lineWidth = 6;
+    dCtx.lineCap = "round";
+    dCtx.shadowColor = dCtx.strokeStyle;
+    dCtx.shadowBlur = 14;
+    dCtx.beginPath();
+    dCtx.moveTo(lastPt.x, lastPt.y);
+    dCtx.lineTo(pt.x, pt.y);
+    dCtx.stroke();
+    dCtx.shadowBlur = 0;
+    lastPt = pt;
+  });
+  function canvasPt(e) {
+    const r = drawCanvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * (drawCanvas.width / r.width), y: (e.clientY - r.top) * (drawCanvas.height / r.height) };
+  }
+
+  async function startPublishing(mode) {
+    if (!wt) { await connect(); if (!wt) return; }
+    stopPublishing();
+    pubMode = mode;
+    pubGroupId = 1;
+    pubBroadcastName = $("pubName").value.trim() || `live/studio-${mySessionId}`;
+
+    const capCanvas = document.createElement("canvas");
+    capCanvas.width = 480;
+    capCanvas.height = 270;
+    const capCtx = capCanvas.getContext("2d");
+
+    if (mode === "draw") {
+      $("drawWrap").classList.add("open");
+      clearDrawPad();
+    } else {
+      try {
+        pubMediaStream = mode === "cam"
+          ? await navigator.mediaDevices.getUserMedia({ video: { width: 480, height: 270, frameRate: 15 }, audio: false })
+          : await navigator.mediaDevices.getDisplayMedia({ video: { width: 640, height: 360, frameRate: 12 }, audio: false });
+        pubVideoEl = document.createElement("video");
+        pubVideoEl.srcObject = pubMediaStream;
+        pubVideoEl.muted = true;
+        await pubVideoEl.play();
+      } catch (e) {
+        logWire("err", `Media capture failed: ${e}`);
+        return;
+      }
+    }
+
+    await sendCtrl({
+      type: "ANNOUNCE",
+      broadcast: {
+        name: pubBroadcastName,
+        title: `${pubBroadcastName} (${mode === "draw" ? "Neon Draw" : mode === "cam" ? "Webcam" : "Screen"})`,
+        source: "browser",
+        tracks: [{ name: "video", kind: "video", codec: "webp", width: 480, height: 270, fps: 12 }],
+        viewers: 0,
+      },
+    });
+    $("pubStopBtn").style.display = "inline-block";
+    $("pubStatus").textContent = `LIVE as ${pubBroadcastName} · streaming MoQ Groups!`;
+
+    let pendingObjs = [];
+    const FPS = 12;
+    const GOP = 6; // 0.5s MoQ Groups (2 QUIC uni-streams/sec)
+
+    pubTimer = setInterval(async () => {
+      if (!wt) return;
+      if (mode === "draw") {
+        // Subtle fade trail effect
+        dCtx.fillStyle = "rgba(7, 9, 16, 0.03)";
+        dCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
+        capCtx.drawImage(drawCanvas, 0, 0, capCanvas.width, capCanvas.height);
+      } else if (pubVideoEl) {
+        capCtx.drawImage(pubVideoEl, 0, 0, capCanvas.width, capCanvas.height);
+      }
+      const blob = await new Promise(res => capCanvas.toBlob(res, "image/webp", 0.65));
+      if (!blob) return;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const objId = pendingObjs.length;
+      pendingObjs.push({ objId, ts: BigInt(Date.now()) * 1000n, flags: objId === 0 ? 1 : 0, bytes });
+
+      if (pendingObjs.length >= GOP) {
+        const objs = pendingObjs;
+        pendingObjs = [];
+        const gid = pubGroupId++;
+        publishGroupUni(pubBroadcastName, "video", gid, objs).catch(() => {});
+      }
+    }, 1000 / FPS);
+  }
+
+  async function publishGroupUni(broadcast, track, groupId, objs) {
+    if (!wt) return;
+    const hdr = encoder.encode(JSON.stringify({
+      broadcast, track, group_id: groupId, priority: 2, codec: "webp", width: 480, height: 270
+    }));
+    const bodyLen = objs.reduce((a, o) => a + 17 + o.bytes.length, 0);
+    const wire = new Uint8Array(2 + hdr.length + bodyLen);
+    const dv = new DataView(wire.buffer);
+    dv.setUint16(0, hdr.length, false);
+    wire.set(hdr, 2);
+    let pos = 2 + hdr.length;
+    for (const o of objs) {
+      dv.setUint32(pos, o.objId, false);
+      dv.setBigUint64(pos + 4, o.ts, false);
+      wire[pos + 12] = o.flags;
+      dv.setUint32(pos + 13, o.bytes.length, false);
+      wire.set(o.bytes, pos + 17);
+      pos += 17 + o.bytes.length;
+    }
+    const uni = await wt.createUnidirectionalStream();
+    const w = uni.getWriter();
+    await w.write(wire);
+    await w.close();
+  }
+
+  function stopPublishing() {
+    if (pubTimer) { clearInterval(pubTimer); pubTimer = null; }
+    if (pubMediaStream) { pubMediaStream.getTracks().forEach(t => t.stop()); pubMediaStream = null; }
+    pubVideoEl = null;
+    $("drawWrap").classList.remove("open");
+    $("pubStopBtn").style.display = "none";
+    $("pubStatus").textContent = "Idle · open a 2nd tab to watch yourself live!";
+    if (pubBroadcastName && ctrlWriter) {
+      sendCtrl({ type: "UNANNOUNCE", name: pubBroadcastName }).catch(() => {});
+    }
+    pubBroadcastName = null;
+  }
+
+  // UI Event Wiring
+  $("connectBtn").onclick = connect;
+  $("pubDrawBtn").onclick = () => startPublishing("draw");
+  $("pubCamBtn").onclick = () => startPublishing("cam");
+  $("pubScreenBtn").onclick = () => startPublishing("screen");
+  $("pubStopBtn").onclick = stopPublishing;
+
+  $("audioBtn").onclick = () => {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    audioEnabled = !audioEnabled;
+    $("audioBtn").textContent = audioEnabled ? "🔊 MoQ Audio Live" : "🔇 Enable MoQ Audio";
+    $("audioBtn").className = audioEnabled ? "primary" : "cyan";
+  };
+
+  document.querySelectorAll(".pal-btn").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll(".pal-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      sendCtrl({ type: "SYNTH_PARAMS", palette: Number(btn.dataset.pal) });
+    };
+  });
+  document.querySelectorAll(".scale-btn").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll(".scale-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      sendCtrl({ type: "SYNTH_PARAMS", audio_scale: Number(btn.dataset.scale) });
+    };
+  });
+  $("speedSlider").oninput = (e) => {
+    $("speedVal").textContent = `${Number(e.target.value).toFixed(1)}x`;
+    sendCtrl({ type: "SYNTH_PARAMS", speed: Number(e.target.value) });
+  };
+  $("dropSlider").oninput = (e) => {
+    $("dropVal").textContent = `${e.target.value}%`;
+    sendCtrl({ type: "SYNTH_PARAMS", drop_pct: Number(e.target.value) });
+  };
+
+  document.querySelectorAll(".reactions button").forEach(btn => {
+    btn.onclick = () => {
+      const x = 0.15 + Math.random() * 0.7;
+      const y = 0.72 + Math.random() * 0.15;
+      spawnFloater(btn.dataset.emoji, x, y);
+      sendDatagram({ t: "react", broadcast: activeBroadcast, emoji: btn.dataset.emoji, x, y, sender: `s${mySessionId}` });
+    };
+  });
+
+  let lastCursorSend = 0;
+  $("stageWrap").addEventListener("pointermove", (e) => {
+    const now = performance.now();
+    if (!wt || now - lastCursorSend < 45) return;
+    lastCursorSend = now;
+    const r = playerCanvas.getBoundingClientRect();
+    const x = (e.clientX - r.left) / r.width;
+    const y = (e.clientY - r.top) / r.height;
+    sendDatagram({ t: "cursor", broadcast: activeBroadcast, x, y, color: myColor, sender: `s${mySessionId}` });
+  });
+
+  // Boot: fetch /cert-hash and auto-populate WebTransport URL
+  async function init() {
+    try {
+      const r = await fetch("/cert-hash");
+      certMeta = await r.json();
+      const qWt = new URLSearchParams(location.search).get("wt");
+      const host = location.hostname || "127.0.0.1";
+      const port = certMeta.self_signed ? (certMeta.udp_port || 4435) : (location.port || 443);
+      $("wtUrl").value = qWt || certMeta.wt_url || `https://${host}:${port}/moq`;
+      logWire("sys", `Loaded Worker cert info (self_signed=${certMeta.self_signed}, udp_port=${port})`);
+      connect();
+    } catch (e) {
+      $("wtUrl").value = `https://${location.hostname || "127.0.0.1"}:4435/moq`;
+      logWire("err", `Could not fetch /cert-hash: ${e}`);
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

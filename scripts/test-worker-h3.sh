@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end local test for the production HTTP/3 Workers (quinn and/or quiche).
+# End-to-end local test for the HTTP/3 Workers (quinn and/or quiche) over node:dgram.
 # Starts `wrangler dev` with local UDP ingress and exercises GET /, GET /health,
-# POST /echo, and 404 over real HTTP/3 (`curl --http3-only -k`).
+# POST /echo, 404, and concurrent clients over HTTP/3 (`curl --http3-only -k`).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -22,19 +22,19 @@ CURL_BIN="$(find_h3_curl)"
 echo "Using HTTP/3 curl: $CURL_BIN ($("$CURL_BIN" --version | head -n 1))"
 
 test_worker() {
-  local name="$1" dir="$2" http_port="$3" udp_port="$4" expected_stack="$5"
+  local name="$1" dir="$2" udp_port="$3" expected_stack="$4"
   local log="/tmp/wrangler-test-${name}.log"
   rm -f "$log"
 
   echo ""
-  echo "==> Testing $name Worker (HTTP :$http_port, UDP/HTTP3 :$udp_port)"
+  echo "==> Testing $name Worker (HTTP/3 UDP :$udp_port)"
   (cd "$dir" && npx wrangler dev >"$log" 2>&1) &
   local wpid=$!
   trap 'kill $wpid 2>/dev/null || true; wait $wpid 2>/dev/null || true' RETURN
 
   local ready=0
   for _ in $(seq 1 180); do
-    if "$CURL_BIN" -sf "http://127.0.0.1:${http_port}/health" >/dev/null 2>&1; then
+    if "$CURL_BIN" --http3-only -k -sf --max-time 2 "https://127.0.0.1:${udp_port}/health" >/dev/null 2>&1; then
       ready=1
       break
     fi
@@ -50,11 +50,6 @@ test_worker() {
     cat "$log" >&2
     return 1
   fi
-
-  local http_health
-  http_health="$("$CURL_BIN" -sf "http://127.0.0.1:${http_port}/health")"
-  echo "  HTTP  GET /health -> $http_health"
-  echo "$http_health" | grep -q "\"stack\":\"$expected_stack\""
 
   local h3_root
   h3_root="$("$CURL_BIN" --http3-only -k -sf --max-time 10 "https://127.0.0.1:${udp_port}/")"
@@ -84,6 +79,17 @@ test_worker() {
     return 1
   fi
 
+  local tmp_a="/tmp/h3-conc-${name}-a" tmp_b="/tmp/h3-conc-${name}-b"
+  "$CURL_BIN" --http3-only -k -sf --max-time 10 -X POST -d "conc-a-${name}" "https://127.0.0.1:${udp_port}/echo" >"$tmp_a" &
+  local p1=$!
+  "$CURL_BIN" --http3-only -k -sf --max-time 10 -X POST -d "conc-b-${name}" "https://127.0.0.1:${udp_port}/echo" >"$tmp_b" &
+  local p2=$!
+  wait "$p1" "$p2"
+  test "$(cat "$tmp_a")" = "conc-a-${name}"
+  test "$(cat "$tmp_b")" = "conc-b-${name}"
+  rm -f "$tmp_a" "$tmp_b"
+  echo "  HTTP3 concurrent  -> PASS (2 concurrent clients)"
+
   kill "$wpid" 2>/dev/null || true
   wait "$wpid" 2>/dev/null || true
   trap - RETURN
@@ -92,14 +98,14 @@ test_worker() {
 
 case "$TARGET" in
   quinn)
-    test_worker quinn "$REPO/workers/quinn-h3" 8787 4433 quinn
+    test_worker quinn "$REPO/workers/quinn-h3" 4433 quinn
     ;;
   quiche)
-    test_worker quiche "$REPO/workers/quiche-h3" 8788 4434 quiche
+    test_worker quiche "$REPO/workers/quiche-h3" 4434 quiche
     ;;
   both)
-    test_worker quinn "$REPO/workers/quinn-h3" 8787 4433 quinn
-    test_worker quiche "$REPO/workers/quiche-h3" 8788 4434 quiche
+    test_worker quinn "$REPO/workers/quinn-h3" 4433 quinn
+    test_worker quiche "$REPO/workers/quiche-h3" 4434 quiche
     ;;
   *)
     echo "usage: $0 [quinn|quiche|both]" >&2

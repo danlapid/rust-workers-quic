@@ -1,240 +1,154 @@
-//! Production Cloudflare Worker serving HTTP/3 (QUIC) over inbound UDP using
-//! `quinn` + `h3` + `rustls` (`ring`) compiled to `wasm32-unknown-emscripten`.
+//! Standard Rust HTTP/3 server (`quinn` + `h3` + `rustls`/`ring`).
 //!
-//! - `#[event(connect)]` receives inbound UDP flows (from Spectrum UDP in prod
-//!   or `wrangler dev` locally) and terminates QUIC + TLS 1.3 + HTTP/3 in Rust.
-//! - `#[event(fetch)]` serves an HTTP status/health endpoint.
+//! Runs natively (`cargo run`) or on Cloudflare Workers (`worker-build --emscripten`)
+//! over `node:dgram` using the exact same `quinn::Endpoint::server` code.
 
 mod tls;
-mod udp;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::SocketAddr;
 
+use anyhow::Result;
 use bytes::{Buf, Bytes};
-use http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode};
-use quinn::{Endpoint, EndpointConfig, TokioRuntime};
-use serde::Serialize;
-use worker::{
-    console_debug, console_error, console_log, event, worker_sys, Context, Env, Error, Request,
-    Response,
-};
+use http::{Method, Request, Response, StatusCode};
 
-use crate::udp::WorkerUdpHandle;
+async fn run_server(addr: SocketAddr, pem: Option<(String, String)>) -> Result<()> {
+    let cfg = tls::server_config(pem.as_ref().map(|(c, k)| (c.as_str(), k.as_str())))?;
+    let endpoint = quinn::Endpoint::server(cfg, addr)?;
+    println!("quinn HTTP/3 server listening on {}", endpoint.local_addr()?);
 
-fn main() {}
-
-#[derive(Serialize)]
-struct StatusBody<'a> {
-    ok: bool,
-    stack: &'static str,
-    tls: &'static str,
-    protocol: &'a str,
-    cert_mode: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    peer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'static str>,
-}
-
-#[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
-    let cert_mode = tls::cert_mode(&env).as_str();
-    match req.path().as_str() {
-        "/health" => Response::from_json(&StatusBody {
-            ok: true,
-            stack: "quinn",
-            tls: "rustls+ring",
-            protocol: "HTTP",
-            cert_mode,
-            peer: None,
-            path: Some("/health".to_string()),
-            message: None,
-        }),
-        "/" => Response::from_json(&StatusBody {
-            ok: true,
-            stack: "quinn",
-            tls: "rustls+ring",
-            protocol: "HTTP",
-            cert_mode,
-            peer: None,
-            path: Some("/".to_string()),
-            message: Some("Send HTTP/3 over UDP to this Worker's Spectrum UDP endpoint."),
-        }),
-        _ => Response::error("Not Found", 404),
-    }
-}
-
-#[event(connect(udp))]
-async fn connect(socket: worker_sys::Socket, env: Env, _ctx: Context) -> worker::Result<()> {
-    if socket.protocol().as_deref() != Some("udp") {
-        return Err(Error::RustError(format!(
-            "quinn-h3-worker expects UDP ingress, got {:?}",
-            socket.protocol()
-        )));
-    }
-
-    let (server_config, cert_mode) = tls::load_server_config(&env)
-        .map_err(|e| Error::RustError(format!("TLS config error: {e:#}")))?;
-    let handle = WorkerUdpHandle::from_inbound(socket)
-        .await
-        .map_err(|e| Error::RustError(format!("UDP init error: {e:#}")))?;
-
-    let peer = handle.peer_addr;
-    let flow_closed = handle.flow_closed.clone();
-
-    let endpoint = Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        Some(server_config),
-        handle.socket.clone(),
-        Arc::new(TokioRuntime),
-    )
-    .map_err(|e| Error::RustError(format!("quinn endpoint error: {e}")))?;
-
-    // Serve QUIC connections arriving on this peer's UDP flow until the flow
-    // closes or the client finishes its session.
-    let closed_fut = flow_closed.notified();
-    tokio::pin!(closed_fut);
-
-    loop {
-        let incoming = tokio::select! {
-            _ = &mut closed_fut => break,
-            inc = endpoint.accept() => match inc {
-                Some(inc) => inc,
-                None => break,
-            },
-        };
-
-        let cert_mode_str = cert_mode.as_str();
-        let connection = tokio::select! {
-            _ = &mut closed_fut => break,
-            conn = incoming => match conn {
-                Ok(conn) => conn,
-                Err(e) => {
-                    console_error!("quinn handshake failed from {peer}: {e}");
-                    continue;
+    while let Some(incoming) = endpoint.accept().await {
+        let peer = incoming.remote_address();
+        tokio::spawn(async move {
+            let conn = match incoming.await {
+                Ok(c) => c,
+                Err(e) => return eprintln!("handshake failed ({peer}): {e}"),
+            };
+            if let Err(e) = serve_connection(conn, peer).await {
+                let msg = format!("{e:#}");
+                if !msg.contains("absence of any error") && !msg.contains("H3_NO_ERROR") {
+                    eprintln!("connection ended ({peer}): {msg}");
                 }
-            },
-        };
-
-        console_log!("quinn QUIC connection established from {peer}");
-        if let Err(e) = serve_h3_connection(connection, peer.to_string(), cert_mode_str).await {
-            let msg = format!("{e:#}");
-            if msg.contains("absence of any error") || msg.contains("H3_NO_ERROR") {
-                console_debug!("quinn H3 connection closed cleanly ({peer})");
-            } else {
-                console_error!("quinn H3 connection ended ({peer}): {msg}");
-            }
-        }
-        // Give the outbound writer task a moment to flush CONNECTION_CLOSE frames.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        break;
-    }
-
-    endpoint.close(0u32.into(), b"done");
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    handle.close();
-    Ok(())
-}
-
-async fn serve_h3_connection(
-    connection: quinn::Connection,
-    peer: String,
-    cert_mode: &'static str,
-) -> anyhow::Result<()> {
-    let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-        h3::server::Connection::new(h3_quinn::Connection::new(connection)).await?;
-
-    while let Some(resolver) = h3_conn.accept().await? {
-        let (req, stream) = resolver.resolve_request().await?;
-        let peer = peer.clone();
-        tokio::task::spawn_local(async move {
-            if let Err(e) = handle_h3_request(req, stream, peer, cert_mode).await {
-                console_error!("quinn H3 request error: {e:#}");
             }
         });
     }
     Ok(())
 }
 
-async fn handle_h3_request(
-    req: HttpRequest<()>,
-    mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    peer: String,
-    cert_mode: &'static str,
-) -> anyhow::Result<()> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
+async fn serve_connection(conn: quinn::Connection, peer: SocketAddr) -> Result<()> {
+    let mut h3 = h3::server::Connection::new(h3_quinn::Connection::new(conn)).await?;
+    while let Some(resolver) = h3.accept().await? {
+        let (req, stream) = resolver.resolve_request().await?;
+        tokio::spawn(async move {
+            if let Err(e) = handle_request(req, stream, peer).await {
+                eprintln!("request error ({peer}): {e:#}");
+            }
+        });
+    }
+    Ok(())
+}
 
-    let (status, content_type, body) = match (method, path.as_str()) {
-        (Method::GET, "/") => {
-            let payload = serde_json::to_vec(&StatusBody {
-                ok: true,
-                stack: "quinn",
-                tls: "rustls+ring",
-                protocol: "HTTP/3",
-                cert_mode,
-                peer: Some(peer),
-                path: Some(path),
-                message: Some("Hello from HTTP/3 on Cloudflare Workers (quinn)!"),
-            })?;
-            (StatusCode::OK, "application/json", Bytes::from(payload))
-        }
-        (Method::GET, "/health") => {
-            let payload = serde_json::to_vec(&StatusBody {
-                ok: true,
-                stack: "quinn",
-                tls: "rustls+ring",
-                protocol: "HTTP/3",
-                cert_mode,
-                peer: Some(peer),
-                path: Some(path),
-                message: None,
-            })?;
-            (StatusCode::OK, "application/json", Bytes::from(payload))
-        }
-        (Method::POST, "/echo") => {
+async fn handle_request(
+    req: Request<()>,
+    mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    peer: SocketAddr,
+) -> Result<()> {
+    let (status, content_type, body) = match (req.method(), req.uri().path()) {
+        (&Method::GET, "/") => (
+            StatusCode::OK,
+            "application/json",
+            Bytes::from(format!(
+                r#"{{"ok":true,"stack":"quinn","protocol":"HTTP/3","peer":"{peer}","path":"/"}}"#
+            )),
+        ),
+        (&Method::GET, "/health") => (
+            StatusCode::OK,
+            "application/json",
+            Bytes::from(r#"{"ok":true,"stack":"quinn","protocol":"HTTP/3"}"#),
+        ),
+        (&Method::POST, "/echo") => {
             let mut echoed = Vec::new();
             while let Some(mut chunk) = stream.recv_data().await? {
                 while chunk.has_remaining() {
-                    let slice = chunk.chunk();
-                    echoed.extend_from_slice(slice);
-                    let n = slice.len();
+                    let s = chunk.chunk();
+                    echoed.extend_from_slice(s);
+                    let n = s.len();
                     chunk.advance(n);
                 }
             }
-            (
-                StatusCode::OK,
-                "application/octet-stream",
-                Bytes::from(echoed),
-            )
+            (StatusCode::OK, "application/octet-stream", Bytes::from(echoed))
         }
-        _ => {
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "ok": false,
-                "error": "not found",
-                "path": path,
-            }))?;
-            (
-                StatusCode::NOT_FOUND,
-                "application/json",
-                Bytes::from(payload),
-            )
-        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            "application/json",
+            Bytes::from(r#"{"ok":false,"error":"not found"}"#),
+        ),
     };
 
-    let response = HttpResponse::builder()
+    let resp = Response::builder()
         .status(status)
         .header("content-type", content_type)
-        .header("server", "rust-workers-quic/quinn")
         .body(())?;
-
-    stream.send_response(response).await?;
+    stream.send_response(resp).await?;
     if !body.is_empty() {
         stream.send_data(body).await?;
     }
     stream.finish().await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint: native CLI (`cargo run`) or Cloudflare Workers (`connect_udp`)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "emscripten"))]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(4433);
+    let pem = std::env::var("TLS_CERT_PEM")
+        .ok()
+        .zip(std::env::var("TLS_KEY_PEM").ok());
+    run_server(SocketAddr::from(([0, 0, 0, 0], port)), pem).await
+}
+
+#[cfg(target_os = "emscripten")]
+fn main() {}
+
+#[cfg(target_os = "emscripten")]
+#[wasm_bindgen::prelude::wasm_bindgen(experimental_tokio)]
+pub async fn connect_udp(
+    socket: worker::worker_sys::Socket,
+    env: worker::Env,
+    _ctx: wasm_bindgen::JsValue,
+) -> std::result::Result<(), wasm_bindgen::JsValue> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::Relaxed) {
+        let port: u16 = env
+            .var("PORT")
+            .ok()
+            .and_then(|v| v.to_string().parse().ok())
+            .unwrap_or(0); // 0 claims the declared UDP listener port via node:dgram
+        let pem = env
+            .secret("TLS_CERT_PEM")
+            .ok()
+            .zip(env.secret("TLS_KEY_PEM").ok())
+            .map(|(c, k)| (c.to_string(), k.to_string()));
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        tokio::spawn(async move {
+            if let Err(e) = run_server(addr, pem).await {
+                eprintln!("quinn server error: {e:#}");
+            }
+        });
+        // Let the server bind before routing the first inbound flow.
+        tokio::task::yield_now().await;
+    }
+
+    worker::Socket::from(socket)
+        .handle_as_node_connection()
+        .await
+        .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))
 }

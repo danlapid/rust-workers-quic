@@ -1,396 +1,260 @@
-//! Production Cloudflare Worker serving HTTP/3 (QUIC) over inbound UDP using
-//! Cloudflare's `quiche` + BoringSSL compiled to `wasm32-unknown-emscripten`.
+//! Standard Rust HTTP/3 server (`quiche` + BoringSSL + `tokio::net::UdpSocket`).
 //!
-//! `quiche` is sans-I/O: `#[event(connect(udp))]` feeds incoming datagrams from
-//! the Workers inbound UDP `Socket` directly into `quiche::Connection` and
-//! `quiche::h3::Connection`, and writes outgoing QUIC datagrams straight back.
+//! Runs natively (`cargo run`) or on Cloudflare Workers (`worker-build --emscripten`)
+//! over `node:dgram` using the exact same `quiche` server loop.
 
 mod tls;
-mod udp;
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::time::Duration;
 
+use anyhow::Result;
 use quiche::h3::NameValue;
-use serde::Serialize;
-use worker::{
-    console_debug, console_error, console_log, event, worker_sys, Context, Env, Error, Request,
-    Response,
-};
-
-use crate::udp::InboundUdp;
+use tokio::net::UdpSocket;
 
 const MAX_DATAGRAM_SIZE: usize = 1200;
+const LOCAL_CONN_ID_LEN: usize = 16;
 
-fn main() {}
-
-#[derive(Serialize)]
-struct StatusBody<'a> {
-    ok: bool,
-    stack: &'static str,
-    tls: &'static str,
-    protocol: &'a str,
-    cert_mode: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    peer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    message: Option<&'static str>,
+struct Client {
+    conn: quiche::Connection,
+    h3: Option<quiche::h3::Connection>,
+    peer: SocketAddr,
+    requests: HashMap<u64, (String, String, Vec<u8>)>,
+    responses: HashMap<u64, (Vec<u8>, usize)>,
 }
 
-struct PendingRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
-}
+async fn run_server(addr: SocketAddr, pem: Option<(String, String)>) -> Result<()> {
+    let mut config = tls::server_config(pem.as_ref().map(|(c, k)| (c.as_str(), k.as_str())))?;
+    let h3_config = quiche::h3::Config::new()?;
+    let udp = UdpSocket::bind(addr).await?;
+    let local = udp.local_addr()?;
+    println!("quiche HTTP/3 server listening on {local}");
 
-struct PartialResponse {
-    body: Vec<u8>,
-    written: usize,
-}
-
-#[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
-    let cert_mode = tls::cert_mode(&env).as_str();
-    match req.path().as_str() {
-        "/health" => Response::from_json(&StatusBody {
-            ok: true,
-            stack: "quiche",
-            tls: "BoringSSL",
-            protocol: "HTTP",
-            cert_mode,
-            peer: None,
-            path: Some("/health".to_string()),
-            message: None,
-        }),
-        "/" => Response::from_json(&StatusBody {
-            ok: true,
-            stack: "quiche",
-            tls: "BoringSSL",
-            protocol: "HTTP",
-            cert_mode,
-            peer: None,
-            path: Some("/".to_string()),
-            message: Some("Send HTTP/3 over UDP to this Worker's Spectrum UDP endpoint."),
-        }),
-        _ => Response::error("Not Found", 404),
-    }
-}
-
-#[event(connect(udp))]
-async fn connect(socket: worker_sys::Socket, env: Env, _ctx: Context) -> worker::Result<()> {
-    if socket.protocol().as_deref() != Some("udp") {
-        return Err(Error::RustError(format!(
-            "quiche-h3-worker expects UDP ingress, got {:?}",
-            socket.protocol()
-        )));
-    }
-
-    let (mut config, cert_mode) = tls::build_quiche_config(&env)
-        .map_err(|e| Error::RustError(format!("TLS/quiche config error: {e:#}")))?;
-    let mut udp = InboundUdp::from_inbound(socket)
-        .await
-        .map_err(|e| Error::RustError(format!("UDP init error: {e:#}")))?;
-
-    let peer = udp.peer_addr;
-    let local = udp.local_addr;
-
-    let Some(mut first_pkt) = udp
-        .recv()
-        .await
-        .map_err(|e| Error::RustError(format!("{e:#}")))?
-    else {
-        udp.close();
-        return Ok(());
-    };
-
-    let hdr = match quiche::Header::from_slice(&mut first_pkt, quiche::MAX_CONN_ID_LEN) {
-        Ok(hdr) => hdr,
-        Err(e) => {
-            console_debug!("ignoring non-QUIC datagram from {peer}: {e}");
-            udp.close();
-            return Ok(());
-        }
-    };
-
+    let mut clients: HashMap<quiche::ConnectionId<'static>, Client> = HashMap::new();
+    let mut buf = [0u8; 65535];
     let mut out = [0u8; MAX_DATAGRAM_SIZE];
-    if !quiche::version_is_supported(hdr.version) {
-        if let Ok(len) = quiche::negotiate_version(&hdr.scid, &hdr.dcid, &mut out) {
-            let _ = udp.send(&out[..len]).await;
-        }
-        udp.close();
-        return Ok(());
-    }
-
-    let mut scid_bytes = [0u8; 16];
-    getrandom::fill(&mut scid_bytes)
-        .map_err(|e| Error::RustError(format!("random scid failed: {e}")))?;
-    let scid = quiche::ConnectionId::from_ref(&scid_bytes);
-
-    let mut conn = quiche::accept(&scid, None, local, peer, &mut config)
-        .map_err(|e| Error::RustError(format!("quiche::accept failed: {e}")))?;
-
-    let recv_info = quiche::RecvInfo {
-        from: peer,
-        to: local,
-    };
-    if let Err(e) = conn.recv(&mut first_pkt, recv_info) {
-        console_error!("quiche initial recv failed from {peer}: {e}");
-        udp.close();
-        return Ok(());
-    }
-
-    flush_egress(&mut conn, &mut udp, &mut out).await;
-
-    let h3_config = quiche::h3::Config::new()
-        .map_err(|e| Error::RustError(format!("quiche::h3::Config failed: {e}")))?;
-    let mut h3_conn: Option<quiche::h3::Connection> = None;
-    let mut requests: HashMap<u64, PendingRequest> = HashMap::new();
-    let mut partial_responses: HashMap<u64, PartialResponse> = HashMap::new();
-    let mut established_logged = false;
 
     loop {
-        if conn.is_closed() {
-            break;
-        }
+        let timeout = clients
+            .values()
+            .filter_map(|c| c.conn.timeout())
+            .min()
+            .unwrap_or(Duration::from_secs(30));
 
-        let timeout = conn.timeout().unwrap_or(Duration::from_secs(30));
         tokio::select! {
-            pkt = udp.recv() => {
-                match pkt {
-                    Ok(Some(mut data)) => {
-                        if let Err(e) = conn.recv(&mut data, recv_info) {
-                            console_debug!("quiche recv error ({peer}): {e}");
+            recv = udp.recv_from(&mut buf) => {
+                let (len, from) = recv?;
+                let pkt = &mut buf[..len];
+                let Ok(hdr) = quiche::Header::from_slice(pkt, LOCAL_CONN_ID_LEN) else {
+                    continue;
+                };
+
+                let client = match clients.get_mut(&hdr.dcid) {
+                    Some(c) => c,
+                    None if hdr.ty == quiche::Type::Initial => {
+                        if !quiche::version_is_supported(hdr.version) {
+                            if let Ok(n) = quiche::negotiate_version(&hdr.scid, &hdr.dcid, &mut out) {
+                                let _ = udp.send_to(&out[..n], from).await;
+                            }
+                            continue;
                         }
+                        let mut id = [0u8; LOCAL_CONN_ID_LEN];
+                        getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("scid rng: {e}"))?;
+                        let scid = quiche::ConnectionId::from_vec(id.to_vec());
+                        let conn = quiche::accept(&scid, None, local, from, &mut config)?;
+                        clients.entry(scid).or_insert(Client {
+                            conn,
+                            h3: None,
+                            peer: from,
+                            requests: HashMap::new(),
+                            responses: HashMap::new(),
+                        })
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        console_error!("UDP recv error ({peer}): {e:#}");
-                        break;
-                    }
-                }
+                    None => continue,
+                };
+
+                let _ = client.conn.recv(pkt, quiche::RecvInfo { from, to: local });
+                drive_h3(client, &h3_config);
+                flush(client, &udp, &mut out).await;
             }
             _ = tokio::time::sleep(timeout) => {
-                conn.on_timeout();
-            }
-        }
-
-        if (conn.is_established() || conn.is_in_early_data()) && h3_conn.is_none() {
-            match quiche::h3::Connection::with_transport(&mut conn, &h3_config) {
-                Ok(h3) => {
-                    h3_conn = Some(h3);
-                    if !established_logged {
-                        established_logged = true;
-                        console_log!("quiche QUIC connection established from {peer}");
-                    }
-                }
-                Err(e) => {
-                    console_error!("quiche h3 init failed ({peer}): {e}");
-                    break;
+                for client in clients.values_mut() {
+                    client.conn.on_timeout();
+                    flush(client, &udp, &mut out).await;
                 }
             }
         }
 
-        if let Some(h3) = h3_conn.as_mut() {
-            // Drain any writable streams with partial response bodies.
-            for stream_id in conn.writable() {
-                drain_partial_response(&mut conn, h3, stream_id, &mut partial_responses);
-            }
-
-            // Poll HTTP/3 events until Done.
-            loop {
-                match h3.poll(&mut conn) {
-                    Ok((stream_id, quiche::h3::Event::Headers { list, more_frames })) => {
-                        let mut method = String::new();
-                        let mut path = String::new();
-                        for header in list {
-                            match header.name() {
-                                b":method" => {
-                                    method = String::from_utf8_lossy(header.value()).into_owned();
-                                }
-                                b":path" => {
-                                    path = String::from_utf8_lossy(header.value()).into_owned();
-                                }
-                                _ => {}
-                            }
-                        }
-                        let req = PendingRequest {
-                            method,
-                            path,
-                            body: Vec::new(),
-                        };
-                        if more_frames {
-                            requests.insert(stream_id, req);
-                        } else {
-                            respond(
-                                &mut conn,
-                                h3,
-                                stream_id,
-                                req,
-                                &peer.to_string(),
-                                cert_mode.as_str(),
-                                &mut partial_responses,
-                            );
-                        }
-                    }
-                    Ok((stream_id, quiche::h3::Event::Data)) => {
-                        let mut buf = [0u8; 4096];
-                        while let Ok(read) = h3.recv_body(&mut conn, stream_id, &mut buf) {
-                            if let Some(req) = requests.get_mut(&stream_id) {
-                                req.body.extend_from_slice(&buf[..read]);
-                            }
-                        }
-                    }
-                    Ok((stream_id, quiche::h3::Event::Finished)) => {
-                        if let Some(req) = requests.remove(&stream_id) {
-                            respond(
-                                &mut conn,
-                                h3,
-                                stream_id,
-                                req,
-                                &peer.to_string(),
-                                cert_mode.as_str(),
-                                &mut partial_responses,
-                            );
-                        }
-                    }
-                    Ok((stream_id, quiche::h3::Event::Reset(_))) => {
-                        requests.remove(&stream_id);
-                        partial_responses.remove(&stream_id);
-                    }
-                    Ok((_, quiche::h3::Event::PriorityUpdate))
-                    | Ok((_, quiche::h3::Event::GoAway)) => {}
-                    Err(quiche::h3::Error::Done) => break,
-                    Err(e) => {
-                        console_debug!("quiche h3 poll ended ({peer}): {e}");
-                        break;
-                    }
-                }
-            }
-        }
-
-        flush_egress(&mut conn, &mut udp, &mut out).await;
+        clients.retain(|_, c| !c.conn.is_closed());
     }
-
-    flush_egress(&mut conn, &mut udp, &mut out).await;
-    udp.close();
-    Ok(())
 }
 
+fn drive_h3(client: &mut Client, h3_config: &quiche::h3::Config) {
+    if (client.conn.is_established() || client.conn.is_in_early_data()) && client.h3.is_none() {
+        client.h3 = quiche::h3::Connection::with_transport(&mut client.conn, h3_config).ok();
+    }
+    let Some(h3) = client.h3.as_mut() else { return };
+
+    for id in client.conn.writable() {
+        drain_body(&mut client.conn, h3, id, &mut client.responses);
+    }
+
+    loop {
+        match h3.poll(&mut client.conn) {
+            Ok((id, quiche::h3::Event::Headers { list, more_frames })) => {
+                let mut method = String::new();
+                let mut path = String::new();
+                for h in list {
+                    match h.name() {
+                        b":method" => method = String::from_utf8_lossy(h.value()).into_owned(),
+                        b":path" => path = String::from_utf8_lossy(h.value()).into_owned(),
+                        _ => {}
+                    }
+                }
+                if more_frames {
+                    client.requests.insert(id, (method, path, Vec::new()));
+                } else {
+                    respond(&mut client.conn, h3, id, &method, &path, Vec::new(), client.peer, &mut client.responses);
+                }
+            }
+            Ok((id, quiche::h3::Event::Data)) => {
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = h3.recv_body(&mut client.conn, id, &mut tmp) {
+                    if let Some((_, _, body)) = client.requests.get_mut(&id) {
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            }
+            Ok((id, quiche::h3::Event::Finished)) => {
+                if let Some((method, path, body)) = client.requests.remove(&id) {
+                    respond(&mut client.conn, h3, id, &method, &path, body, client.peer, &mut client.responses);
+                }
+            }
+            Ok((id, quiche::h3::Event::Reset(_))) => {
+                client.requests.remove(&id);
+                client.responses.remove(&id);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn respond(
     conn: &mut quiche::Connection,
     h3: &mut quiche::h3::Connection,
     stream_id: u64,
-    req: PendingRequest,
-    peer: &str,
-    cert_mode: &'static str,
-    partial_responses: &mut HashMap<u64, PartialResponse>,
+    method: &str,
+    path: &str,
+    req_body: Vec<u8>,
+    peer: SocketAddr,
+    responses: &mut HashMap<u64, (Vec<u8>, usize)>,
 ) {
-    let (status, content_type, body) = match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => {
-            let payload = serde_json::to_vec(&StatusBody {
-                ok: true,
-                stack: "quiche",
-                tls: "BoringSSL",
-                protocol: "HTTP/3",
-                cert_mode,
-                peer: Some(peer.to_string()),
-                path: Some(req.path),
-                message: Some("Hello from HTTP/3 on Cloudflare Workers (quiche + BoringSSL)!"),
-            })
-            .unwrap_or_default();
-            ("200", "application/json", payload)
-        }
-        ("GET", "/health") => {
-            let payload = serde_json::to_vec(&StatusBody {
-                ok: true,
-                stack: "quiche",
-                tls: "BoringSSL",
-                protocol: "HTTP/3",
-                cert_mode,
-                peer: Some(peer.to_string()),
-                path: Some(req.path),
-                message: None,
-            })
-            .unwrap_or_default();
-            ("200", "application/json", payload)
-        }
-        ("POST", "/echo") => ("200", "application/octet-stream", req.body),
-        _ => {
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "ok": false,
-                "error": "not found",
-                "path": req.path,
-            }))
-            .unwrap_or_default();
-            ("404", "application/json", payload)
-        }
+    let (status, content_type, body) = match (method, path) {
+        ("GET", "/") => (
+            "200",
+            "application/json",
+            format!(r#"{{"ok":true,"stack":"quiche","protocol":"HTTP/3","peer":"{peer}","path":"/"}}"#).into_bytes(),
+        ),
+        ("GET", "/health") => (
+            "200",
+            "application/json",
+            br#"{"ok":true,"stack":"quiche","protocol":"HTTP/3"}"#.to_vec(),
+        ),
+        ("POST", "/echo") => ("200", "application/octet-stream", req_body),
+        _ => ("404", "application/json", br#"{"ok":false,"error":"not found"}"#.to_vec()),
     };
 
-    let len_str = body.len().to_string();
-    let headers = vec![
+    let len = body.len().to_string();
+    let headers = [
         quiche::h3::Header::new(b":status", status.as_bytes()),
         quiche::h3::Header::new(b"content-type", content_type.as_bytes()),
-        quiche::h3::Header::new(b"content-length", len_str.as_bytes()),
-        quiche::h3::Header::new(b"server", b"rust-workers-quic/quiche"),
+        quiche::h3::Header::new(b"content-length", len.as_bytes()),
     ];
-
-    if let Err(e) = h3.send_response(conn, stream_id, &headers, body.is_empty()) {
-        console_error!("quiche h3 send_response error: {e}");
-        return;
-    }
-
-    if !body.is_empty() {
-        partial_responses.insert(stream_id, PartialResponse { body, written: 0 });
-        drain_partial_response(conn, h3, stream_id, partial_responses);
+    if h3.send_response(conn, stream_id, &headers, body.is_empty()).is_ok() && !body.is_empty() {
+        responses.insert(stream_id, (body, 0));
+        drain_body(conn, h3, stream_id, responses);
     }
 }
 
-fn drain_partial_response(
+fn drain_body(
     conn: &mut quiche::Connection,
     h3: &mut quiche::h3::Connection,
     stream_id: u64,
-    partial_responses: &mut HashMap<u64, PartialResponse>,
+    responses: &mut HashMap<u64, (Vec<u8>, usize)>,
 ) {
-    let Some(resp) = partial_responses.get_mut(&stream_id) else {
-        return;
-    };
-    let remaining = &resp.body[resp.written..];
-    match h3.send_body(conn, stream_id, remaining, true) {
-        Ok(written) => {
-            resp.written += written;
-            if resp.written >= resp.body.len() {
-                partial_responses.remove(&stream_id);
-            }
-        }
-        Err(quiche::h3::Error::Done) => {}
-        Err(e) => {
-            console_error!("quiche h3 send_body error: {e}");
-            partial_responses.remove(&stream_id);
+    let Some((body, written)) = responses.get_mut(&stream_id) else { return };
+    if let Ok(n) = h3.send_body(conn, stream_id, &body[*written..], true) {
+        *written += n;
+        if *written >= body.len() {
+            responses.remove(&stream_id);
         }
     }
 }
 
-async fn flush_egress(
-    conn: &mut quiche::Connection,
-    udp: &mut InboundUdp,
-    out: &mut [u8; MAX_DATAGRAM_SIZE],
-) {
-    loop {
-        match conn.send(out) {
-            Ok((write, _send_info)) => {
-                if let Err(e) = udp.send(&out[..write]).await {
-                    console_error!("UDP send error: {e:#}");
-                    break;
-                }
-            }
-            Err(quiche::Error::Done) => break,
-            Err(e) => {
-                console_error!("quiche send error: {e}");
-                conn.close(false, 0x1, b"fail").ok();
-                break;
-            }
+async fn flush(client: &mut Client, udp: &UdpSocket, out: &mut [u8; MAX_DATAGRAM_SIZE]) {
+    while let Ok((n, info)) = client.conn.send(out) {
+        if udp.send_to(&out[..n], info.to).await.is_err() {
+            break;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint: native CLI (`cargo run`) or Cloudflare Workers (`connect_udp`)
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_os = "emscripten"))]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(4434);
+    let pem = std::env::var("TLS_CERT_PEM")
+        .ok()
+        .zip(std::env::var("TLS_KEY_PEM").ok());
+    run_server(SocketAddr::from(([0, 0, 0, 0], port)), pem).await
+}
+
+#[cfg(target_os = "emscripten")]
+fn main() {}
+
+#[cfg(target_os = "emscripten")]
+#[wasm_bindgen::prelude::wasm_bindgen(experimental_tokio)]
+pub async fn connect_udp(
+    socket: worker::worker_sys::Socket,
+    env: worker::Env,
+    _ctx: wasm_bindgen::JsValue,
+) -> std::result::Result<(), wasm_bindgen::JsValue> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !STARTED.swap(true, Ordering::Relaxed) {
+        let port: u16 = env
+            .var("PORT")
+            .ok()
+            .and_then(|v| v.to_string().parse().ok())
+            .unwrap_or(0); // 0 claims the declared UDP listener port via node:dgram
+        let pem = env
+            .secret("TLS_CERT_PEM")
+            .ok()
+            .zip(env.secret("TLS_KEY_PEM").ok())
+            .map(|(c, k)| (c.to_string(), k.to_string()));
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        tokio::spawn(async move {
+            if let Err(e) = run_server(addr, pem).await {
+                eprintln!("quiche server error: {e:#}");
+            }
+        });
+        // Let the server bind before routing the first inbound flow.
+        tokio::task::yield_now().await;
+    }
+
+    worker::Socket::from(socket)
+        .handle_as_node_connection()
+        .await
+        .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))
 }

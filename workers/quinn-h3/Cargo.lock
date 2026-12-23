@@ -675,11 +675,9 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-pemfile",
- "serde",
- "serde_json",
  "tokio",
  "wasm-bindgen",
- "web-sys",
+ "wasm-bindgen-futures",
  "worker",
 ]
 

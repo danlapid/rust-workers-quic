@@ -1,13 +1,13 @@
 # quiche + BoringSSL on `wasm32-unknown-emscripten`
 
-Both the production Cloudflare Worker (`workers/quiche-h3`) and the Node.js outbound client demo
-(`demos/quiche`) compile Cloudflare's `quiche` and its bundled **BoringSSL** (`boring-sys`)
-straight from crates.io to `wasm32-unknown-emscripten` with **zero source patches**.
+`workers/quiche-h3` compiles Cloudflare's `quiche` and its bundled **BoringSSL** (`boring-sys`)
+straight from crates.io to `wasm32-unknown-emscripten` with **zero source patches** and runs a
+standard `tokio::net::UdpSocket` + `quiche` HTTP/3 server over `node:dgram`.
 
 ## Build configuration
 
-`scripts/emscripten-env.sh` supplies the pieces that `boring-sys`'s build script does not infer
-automatically:
+`scripts/emscripten-env.sh` and `scripts/build-quiche-worker.sh` supply the pieces that
+`boring-sys`'s build script does not infer automatically:
 
 - `cmake/boringssl-emscripten.cmake` sets `OPENSSL_NO_ASM=ON` and includes Emscripten's standard
   CMake toolchain file.
@@ -25,14 +25,13 @@ Emscripten's clang defaults to hidden symbol visibility, and BoringSSL's `OPENSS
 expands to empty on Emscripten. Without `-fvisibility=default`, `libclang` reports BoringSSL
 symbols as hidden and `bindgen` omits them.
 
-## Production Worker architecture (`workers/quiche-h3`)
+## Architecture (`workers/quiche-h3`)
 
-`quiche` is sans-I/O, making it a natural fit for Workers' inbound UDP `connect()` API:
-
-- Each incoming client `(IP, port)` UDP flow triggers `#[event(connect(udp))]`.
-- `workers/quiche-h3/src/udp.rs` wraps `worker_sys::Socket` in a cancel-safe datagram reader/writer
-  that handles both raw `Uint8Array` chunks (`workerd >= 2026-12-16`) and `Datagram` objects.
-- `workers/quiche-h3/src/tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` secrets (or an ephemeral
-  `rcgen` self-signed cert in dev) to Emscripten's in-memory `/tmp` filesystem for BoringSSL.
-- QUIC UDP payloads are capped to **1,200 bytes** (`discover_pmtu(false)`) so Spectrum UDP never
-  drops fragmented packets.
+- `run_server()` and `tls.rs` are plain, portable Rust with no `worker` imports — identical to a
+  standard native `quiche` HTTP/3 server (and runnable directly with `cargo run`).
+- A ~20-line `#[cfg(target_os = "emscripten")]` `connect_udp` shim spawns `run_server(0.0.0.0:0)`
+  once on the ambient Tokio loop (claiming the declared UDP listener port via `node:dgram`) and
+  delegates each inbound UDP flow via `Socket::from(socket).handle_as_node_connection()`.
+- `tls.rs` writes `TLS_CERT_PEM` / `TLS_KEY_PEM` (or an ephemeral `rcgen` self-signed cert) to
+  `/tmp` (Emscripten's in-memory FS on Workers) for BoringSSL, and caps QUIC UDP payloads to
+  **1,200 bytes** (`discover_pmtu(false)`).
