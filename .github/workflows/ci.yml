@@ -48,8 +48,13 @@ jobs:
             ~/.cargo/git
           key: rwq-cargo-${{ runner.os }}-${{ hashFiles('workers/**/Cargo.lock', 'rust-toolchain.toml') }}
 
-      - name: Setup (worker-build, wrangler, Emscripten cache)
-        run: bash scripts/setup.sh
+      - name: Install worker-build and Wrangler
+        run: |
+          HOST="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$(worker-build --version 2>/dev/null || true)" != "worker-build 0.9.0" ]; then
+            cargo install --locked --target "$HOST" worker-build --version 0.9.0
+          fi
+          npm install --no-audit --no-fund
 
       - name: Test quinn & quiche HTTP/3 Workers via wrangler dev + HTTP/3 curl
         run: bash scripts/test-worker-h3.sh both

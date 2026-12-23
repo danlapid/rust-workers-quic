@@ -8,6 +8,20 @@
     "cwd": ".",
     "watch_dir": ["src", "Cargo.toml", ".cargo"]
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MOQ_ROOM",
+        "class_name": "MoqRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["MoqRoom"]
+    }
+  ],
   "dev": {
     "ip": "127.0.0.1",
     "port": 8789

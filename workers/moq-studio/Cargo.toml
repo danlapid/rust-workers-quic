@@ -59,5 +59,4 @@ opt-level = "s"
 [patch.crates-io]
 tokio = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
 tokio-macros = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
-mio = { git = "https://github.com/tokio-rs/mio" }
 ring = { git = "https://github.com/guybedford/ring", branch = "emscripten" }

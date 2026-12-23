@@ -75,7 +75,7 @@
     font-size: 12px;
     padding: 8px 10px;
     border-radius: 8px;
-    width: 260px;
+    width: 340px;
   }
   .pill {
     display: inline-flex; align-items: center; gap: 6px;
@@ -301,7 +301,7 @@
       <div class="logo">M</div>
       <div>
         <h1>MoQ Studio · Media over QUIC on Cloudflare Workers</h1>
-        <p>100% Rust Wasm (`quinn` + `h3-webtransport` + `node:dgram`) · Independent QUIC Uni-Streams per MoQ Group + QUIC Datagrams</p>
+        <p>100% Rust Wasm (quinn + h3-webtransport) · Independent QUIC Uni-Streams per MoQ Group + QUIC Datagrams</p>
       </div>
     </div>
     <div class="conn-bar">
@@ -385,10 +385,11 @@
         </div>
         <div class="pub-body">
           <div class="ctrl-row">
-            <input id="pubName" type="text" value="live/studio-1" style="background:#080a0f;border:1px solid var(--border);color:var(--text);font-family:var(--mono);font-size:12px;padding:7px 10px;border-radius:8px;width:165px;" />
+            <input id="pubName" type="text" value="" style="background:#080a0f;border:1px solid var(--border);color:var(--text);font-family:var(--mono);font-size:12px;padding:7px 10px;border-radius:8px;width:175px;" />
             <button id="pubDrawBtn" class="cyan">🎨 Go Live: Neon Draw Pad</button>
             <button id="pubCamBtn">📷 Go Live: Webcam</button>
             <button id="pubScreenBtn">🖥️ Go Live: Screen</button>
+            <button id="pubClearBtn" style="display:none">🧹 Clear Pad</button>
             <button id="pubStopBtn" class="danger" style="display:none">⏹ Stop Broadcast</button>
           </div>
           <div class="draw-wrap" id="drawWrap">
@@ -401,7 +402,7 @@
     <div class="side-col">
       <div class="card">
         <div class="card-hd">
-          <span>Active MoQ Broadcasts (`ANNOUNCE`)</span>
+          <span>Active MoQ Broadcasts</span>
           <span class="sub" id="bcastCount">0 live</span>
         </div>
         <div class="bcast-list" id="bcastList">
@@ -601,6 +602,7 @@
     activeBroadcast = name;
     $("activeBcastLabel").textContent = name;
     lastGroupByTrack.clear();
+    videoQueue.length = 0;
     renderBroadcastList();
 
     for (const sid of activeSubIds) {
@@ -686,21 +688,35 @@
     }
   }
 
+  // Smooth, jitter-buffered video playback queue drained on requestAnimationFrame
+  const videoQueue = [];
+  let lastFrameDrawMs = 0;
+
   function playVideoGroup(hdr, objects) {
     const fps = hdr.codec === "plasma-rgb565" ? 20 : 12;
-    const stepMs = 1000 / fps;
-    objects.forEach((obj, i) => {
-      setTimeout(() => {
-        if (hdr.broadcast !== activeBroadcast) return;
-        $("groupBadge").textContent = `Group #${hdr.group_id} · Obj #${obj.objId}${obj.flags & 1 ? " (KEY)" : ""}`;
-        frameCount++;
-        if (hdr.codec === "plasma-rgb565") {
-          drawRgb565(obj.payload, hdr.width || 96, hdr.height || 54);
-        } else {
-          drawEncodedImage(obj.payload, hdr.codec === "jpeg" ? "image/jpeg" : "image/webp");
-        }
-      }, i * stepMs);
-    });
+    for (const obj of objects) {
+      videoQueue.push({ hdr, obj, fps });
+    }
+    // Live-edge catch-up: keep queue bounded to <= 8 frames so latency stays ultra-low
+    while (videoQueue.length > 8) {
+      videoQueue.shift();
+    }
+  }
+
+  function pumpVideoQueue(nowMs) {
+    if (videoQueue.length === 0) return;
+    const stepMs = 1000 / (videoQueue[0].fps || 20);
+    if (nowMs - lastFrameDrawMs < stepMs * 0.85) return;
+    lastFrameDrawMs = nowMs;
+    const item = videoQueue.shift();
+    if (!item || item.hdr.broadcast !== activeBroadcast) return;
+    $("groupBadge").textContent = `Group #${item.hdr.group_id} · Obj #${item.obj.objId}${item.obj.flags & 1 ? " (KEY)" : ""}`;
+    frameCount++;
+    if (item.hdr.codec === "plasma-rgb565") {
+      drawRgb565(item.obj.payload, item.hdr.width || 160, item.hdr.height || 90);
+    } else {
+      drawEncodedImage(item.obj.payload, item.hdr.codec === "jpeg" ? "image/jpeg" : "image/webp");
+    }
   }
 
   function drawRgb565(bytes, w, h) {
@@ -790,8 +806,9 @@
     floaters.push({ emoji, x: x * overlayCanvas.width, y: y * overlayCanvas.height, vy: -1.4 - Math.random(), alpha: 1 });
   }
 
-  // 60fps overlay + audio waveform renderer
-  function animLoop() {
+  // 60fps overlay + video queue + audio waveform renderer
+  function animLoop(nowMs) {
+    pumpVideoQueue(nowMs || performance.now());
     oCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
     const now = performance.now();
     for (let i = floaters.length - 1; i >= 0; i--) {
@@ -944,6 +961,7 @@
 
     if (mode === "draw") {
       $("drawWrap").classList.add("open");
+      $("pubClearBtn").style.display = "inline-block";
       clearDrawPad();
     } else {
       try {
@@ -975,14 +993,11 @@
 
     let pendingObjs = [];
     const FPS = 12;
-    const GOP = 6; // 0.5s MoQ Groups (2 QUIC uni-streams/sec)
+    const GOP = 2; // 166ms MoQ Groups (6 QUIC uni-streams/sec) for ultra-low latency!
 
     pubTimer = setInterval(async () => {
       if (!wt) return;
       if (mode === "draw") {
-        // Subtle fade trail effect
-        dCtx.fillStyle = "rgba(7, 9, 16, 0.03)";
-        dCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
         capCtx.drawImage(drawCanvas, 0, 0, capCanvas.width, capCanvas.height);
       } else if (pubVideoEl) {
         capCtx.drawImage(pubVideoEl, 0, 0, capCanvas.width, capCanvas.height);
@@ -997,7 +1012,9 @@
         const objs = pendingObjs;
         pendingObjs = [];
         const gid = pubGroupId++;
-        publishGroupUni(pubBroadcastName, "video", gid, objs).catch(() => {});
+        publishGroupUni(pubBroadcastName, "video", gid, objs).catch((e) => {
+          logWire("err", `publishGroupUni #${gid} failed: ${e}`);
+        });
       }
     }, 1000 / FPS);
   }
@@ -1032,6 +1049,7 @@
     if (pubMediaStream) { pubMediaStream.getTracks().forEach(t => t.stop()); pubMediaStream = null; }
     pubVideoEl = null;
     $("drawWrap").classList.remove("open");
+    $("pubClearBtn").style.display = "none";
     $("pubStopBtn").style.display = "none";
     $("pubStatus").textContent = "Idle · open a 2nd tab to watch yourself live!";
     if (pubBroadcastName && ctrlWriter) {
@@ -1045,6 +1063,7 @@
   $("pubDrawBtn").onclick = () => startPublishing("draw");
   $("pubCamBtn").onclick = () => startPublishing("cam");
   $("pubScreenBtn").onclick = () => startPublishing("screen");
+  $("pubClearBtn").onclick = clearDrawPad;
   $("pubStopBtn").onclick = stopPublishing;
 
   $("audioBtn").onclick = () => {
@@ -1097,6 +1116,9 @@
     const y = (e.clientY - r.top) / r.height;
     sendDatagram({ t: "cursor", broadcast: activeBroadcast, x, y, color: myColor, sender: `s${mySessionId}` });
   });
+
+  // Default each tab to a unique broadcast room name so two tabs don't collide.
+  $("pubName").value = "live/studio-" + Math.random().toString(36).slice(2, 5);
 
   // Boot: fetch /cert-hash and auto-populate WebTransport URL
   async function init() {
