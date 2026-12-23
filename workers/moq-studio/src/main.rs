@@ -382,7 +382,10 @@ async fn run_moq_session(
                             let _ = dg_sender_rx.send_datagram(Bytes::from(raw));
                         }
                     }
-                    DatagramMsg::React { .. } | DatagramMsg::Cursor { .. } => {
+                    DatagramMsg::React { .. }
+                    | DatagramMsg::Cursor { .. }
+                    | DatagramMsg::Stroke { .. }
+                    | DatagramMsg::ClearPad { .. } => {
                         if let Some(ref rtx) = rtx_dg {
                             if let Ok(s) = std::str::from_utf8(payload.chunk()) {
                                 let _ = rtx.try_send(RoomOut::Datagram(s.to_string()));

@@ -179,4 +179,6 @@ pub enum DatagramMsg {
     Pong { seq: u32, client_ms: f64, server_us: u64 },
     React { broadcast: String, emoji: String, x: f32, y: f32, sender: String },
     Cursor { broadcast: String, x: f32, y: f32, color: String, sender: String },
+    Stroke { broadcast: String, x0: f32, y0: f32, x1: f32, y1: f32, color: String },
+    ClearPad { broadcast: String },
 }

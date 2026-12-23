@@ -481,6 +481,7 @@
   let pubGroupId = 1;
   let pubBroadcastName = null;
   let pubMode = null;
+  let pubIsOwner = false;
 
   // Small offscreen canvas for smooth RGB565 upscaling
   const offCanvas = document.createElement("canvas");
@@ -797,6 +798,10 @@
           spawnFloater(msg.emoji, msg.x, msg.y);
         } else if (msg.t === "cursor" && msg.broadcast === activeBroadcast) {
           cursors.set(msg.sender, { x: msg.x, y: msg.y, color: msg.color, ts: performance.now() });
+        } else if (msg.t === "stroke" && pubMode === "draw" && msg.broadcast === pubBroadcastName) {
+          drawStroke(msg.x0 * drawCanvas.width, msg.y0 * drawCanvas.height, msg.x1 * drawCanvas.width, msg.y1 * drawCanvas.height, msg.color);
+        } else if (msg.t === "clear_pad" && pubMode === "draw" && msg.broadcast === pubBroadcastName) {
+          clearDrawPad(false);
         }
       } catch {}
     }
@@ -916,12 +921,27 @@
   let drawing = false;
   let lastPt = null;
   let hue = 25;
-  function clearDrawPad() {
+  function drawStroke(x0, y0, x1, y1, color) {
+    dCtx.strokeStyle = color;
+    dCtx.lineWidth = 6;
+    dCtx.lineCap = "round";
+    dCtx.shadowColor = color;
+    dCtx.shadowBlur = 14;
+    dCtx.beginPath();
+    dCtx.moveTo(x0, y0);
+    dCtx.lineTo(x1, y1);
+    dCtx.stroke();
+    dCtx.shadowBlur = 0;
+  }
+  function clearDrawPad(broadcastClear = false) {
     dCtx.fillStyle = "#070910";
     dCtx.fillRect(0, 0, drawCanvas.width, drawCanvas.height);
     dCtx.fillStyle = "rgba(255,255,255,0.22)";
     dCtx.font = "16px monospace";
-    dCtx.fillText("Draw here — streamed live as MoQ Groups over QUIC!", 24, 34);
+    dCtx.fillText("Draw here — synced across same-room Draw Pads & streamed live over MoQ!", 20, 34);
+    if (broadcastClear && pubBroadcastName) {
+      sendDatagram({ t: "clear_pad", broadcast: pubBroadcastName });
+    }
   }
   drawCanvas.addEventListener("pointerdown", (e) => { drawing = true; lastPt = canvasPt(e); });
   drawCanvas.addEventListener("pointerup", () => { drawing = false; lastPt = null; });
@@ -930,16 +950,19 @@
     if (!drawing) return;
     const pt = canvasPt(e);
     hue = (hue + 2) % 360;
-    dCtx.strokeStyle = `hsl(${hue}, 95%, 60%)`;
-    dCtx.lineWidth = 6;
-    dCtx.lineCap = "round";
-    dCtx.shadowColor = dCtx.strokeStyle;
-    dCtx.shadowBlur = 14;
-    dCtx.beginPath();
-    dCtx.moveTo(lastPt.x, lastPt.y);
-    dCtx.lineTo(pt.x, pt.y);
-    dCtx.stroke();
-    dCtx.shadowBlur = 0;
+    const color = `hsl(${hue}, 95%, 60%)`;
+    drawStroke(lastPt.x, lastPt.y, pt.x, pt.y, color);
+    if (pubBroadcastName) {
+      sendDatagram({
+        t: "stroke",
+        broadcast: pubBroadcastName,
+        x0: lastPt.x / drawCanvas.width,
+        y0: lastPt.y / drawCanvas.height,
+        x1: pt.x / drawCanvas.width,
+        y1: pt.y / drawCanvas.height,
+        color,
+      });
+    }
     lastPt = pt;
   });
   function canvasPt(e) {
@@ -978,6 +1001,18 @@
       }
     }
 
+    const alreadyLive = broadcasts.some(b => b.name === pubBroadcastName);
+    if (mode === "draw" && alreadyLive) {
+      pubIsOwner = false;
+      // Joining an existing draw room collaboratively: sync strokes via QUIC Datagrams
+      // and switch the player to watch the live MoQ stream (avoiding dual-publisher GOP collision).
+      $("pubStopBtn").style.display = "inline-block";
+      $("pubStatus").textContent = `COLLAB in ${pubBroadcastName} · drawing synced via QUIC Datagrams!`;
+      subscribeToBroadcast(pubBroadcastName);
+      return;
+    }
+    pubIsOwner = true;
+
     await sendCtrl({
       type: "ANNOUNCE",
       broadcast: {
@@ -989,7 +1024,7 @@
       },
     });
     $("pubStopBtn").style.display = "inline-block";
-    $("pubStatus").textContent = `LIVE as ${pubBroadcastName} · streaming MoQ Groups!`;
+    $("pubStatus").textContent = `LIVE on ${pubBroadcastName} · other tabs: click it in Active MoQ Broadcasts or join same name!`;
 
     let pendingObjs = [];
     const FPS = 12;
@@ -1052,10 +1087,11 @@
     $("pubClearBtn").style.display = "none";
     $("pubStopBtn").style.display = "none";
     $("pubStatus").textContent = "Idle · open a 2nd tab to watch yourself live!";
-    if (pubBroadcastName && ctrlWriter) {
+    if (pubBroadcastName && pubIsOwner && ctrlWriter) {
       sendCtrl({ type: "UNANNOUNCE", name: pubBroadcastName }).catch(() => {});
     }
     pubBroadcastName = null;
+    pubIsOwner = false;
   }
 
   // UI Event Wiring
@@ -1063,7 +1099,7 @@
   $("pubDrawBtn").onclick = () => startPublishing("draw");
   $("pubCamBtn").onclick = () => startPublishing("cam");
   $("pubScreenBtn").onclick = () => startPublishing("screen");
-  $("pubClearBtn").onclick = clearDrawPad;
+  $("pubClearBtn").onclick = () => clearDrawPad(true);
   $("pubStopBtn").onclick = stopPublishing;
 
   $("audioBtn").onclick = () => {
