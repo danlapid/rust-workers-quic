@@ -12,8 +12,10 @@
   "scripts": {
     "dev:quinn": "cd workers/quinn-h3 && npx wrangler dev",
     "dev:quiche": "cd workers/quiche-h3 && npx wrangler dev",
+    "dev:moq": "cd workers/moq-studio && npx wrangler dev",
     "deploy:quinn": "cd workers/quinn-h3 && npx wrangler deploy",
     "deploy:quiche": "cd workers/quiche-h3 && npx wrangler deploy",
+    "deploy:moq": "cd workers/moq-studio && npx wrangler deploy",
     "test:quinn": "bash scripts/test-worker-h3.sh quinn",
     "test:quiche": "bash scripts/test-worker-h3.sh quiche",
     "test:workers": "bash scripts/test-worker-h3.sh both"

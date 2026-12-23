@@ -58,6 +58,7 @@ hello HTTP/3!
 
 | Path | What |
 | --- | --- |
+| `workers/moq-studio/` | **Browser MoQ Studio & Live Relay:** real-time Media over QUIC (WebTransport + HTTP/3 + QUIC Datagrams) with a Rust Wasm procedural A/V broadcaster, live browser webcam/screen/draw-pad fan-out relay, QUIC uni-stream waterfall, and protocol inspector. |
 | `workers/quinn-h3/` | Standard Rust `quinn` + `h3` + `rustls` (`ring`) HTTP/3 server (native + Cloudflare Worker). |
 | `workers/quiche-h3/` | Standard Rust `quiche` + `BoringSSL` HTTP/3 server (native + Cloudflare Worker). |
 | `cmake/boringssl-emscripten.cmake` | BoringSSL `OPENSSL_NO_ASM` + Emscripten CMake toolchain wrapper. |

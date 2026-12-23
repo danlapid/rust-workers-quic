@@ -1,0 +1,25 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "rust-workers-moq-studio",
+  "main": "build/index.js",
+  "compatibility_date": "2026-12-16",
+  "build": {
+    "command": "worker-build --emscripten --release",
+    "cwd": ".",
+    "watch_dir": ["src", "Cargo.toml", ".cargo"]
+  },
+  "dev": {
+    "ip": "127.0.0.1",
+    "port": 8789
+  },
+  "connect": [
+    {
+      "protocol": "udp",
+      "address": "127.0.0.1",
+      "port": 4435
+    }
+  ],
+  "observability": {
+    "enabled": true
+  }
+}

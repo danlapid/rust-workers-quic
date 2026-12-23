@@ -18,6 +18,7 @@ Both crates are written as standard, portable Rust HTTP/3 servers (`run_server()
 
 | Path | What |
 | --- | --- |
+| `workers/moq-studio/` | Browser-ready Media over QUIC (MoQ) Studio & Live Relay over `h3-webtransport` + `quinn` + `node:dgram` (HTTP UI `:8789`, WebTransport/HTTP3 UDP `:4435`). |
 | `workers/quinn-h3/` | Standalone Cargo workspace for the `quinn` + `h3` + `rustls`/`ring` HTTP/3 server (`worker-build --emscripten`, UDP `:4433` in dev). |
 | `workers/quiche-h3/` | Standalone Cargo workspace for the `quiche` + `BoringSSL` HTTP/3 server (`scripts/build-quiche-worker.sh`, UDP `:4434` in dev). |
 | `scripts/emscripten-env.sh` | Shared discovery of `worker-build`'s cached Emscripten SDK, `libclang`, and macOS Python `emcc` shim for BoringSSL. |
