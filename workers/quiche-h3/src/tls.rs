@@ -1,20 +1,28 @@
 //! Standard `quiche` + BoringSSL server configuration.
+//!
+//! Uses `boring` (already linked by `quiche`) to generate an ephemeral
+//! self-signed ECDSA P-256 cert when `TLS_CERT_PEM`/`TLS_KEY_PEM` are unset —
+//! no second crypto library (`ring`/`rcgen`) needed.
 
 use std::fs;
 
 use anyhow::{Context, Result};
+use boring::asn1::Asn1Time;
+use boring::bn::BigNum;
+use boring::ec::{EcGroup, EcKey};
+use boring::hash::MessageDigest;
+use boring::nid::Nid;
+use boring::pkey::PKey;
+use boring::x509::extension::SubjectAlternativeName;
+use boring::x509::{X509Builder, X509NameBuilder};
 
 const CERT_PATH: &str = "/tmp/quiche-cert.pem";
 const KEY_PATH: &str = "/tmp/quiche-key.pem";
 
 pub fn server_config(pem: Option<(&str, &str)>) -> Result<quiche::Config> {
     let (cert_pem, key_pem) = match pem {
-        Some((c, k)) => (c.to_string(), k.to_string()),
-        None => {
-            let cert = rcgen::generate_simple_self_signed(["localhost".into(), "127.0.0.1".into()])
-                .context("generate self-signed TLS cert")?;
-            (cert.cert.pem(), cert.signing_key.serialize_pem())
-        }
+        Some((c, k)) => (c.as_bytes().to_vec(), k.as_bytes().to_vec()),
+        None => generate_self_signed_boring()?,
     };
 
     let _ = fs::create_dir_all("/tmp");
@@ -37,4 +45,35 @@ pub fn server_config(pem: Option<(&str, &str)>) -> Result<quiche::Config> {
     cfg.set_initial_max_streams_uni(16);
     cfg.set_disable_active_migration(true);
     Ok(cfg)
+}
+
+fn generate_self_signed_boring() -> Result<(Vec<u8>, Vec<u8>)> {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
+    let ec_key = EcKey::generate(&group)?;
+    let pkey = PKey::from_ec_key(ec_key)?;
+
+    let mut name = X509NameBuilder::new()?;
+    name.append_entry_by_text("CN", "localhost")?;
+    let name = name.build();
+
+    let mut builder = X509Builder::new()?;
+    builder.set_version(2)?;
+    let serial = BigNum::from_u32(1)?.to_asn1_integer()?;
+    builder.set_serial_number(&serial)?;
+    builder.set_subject_name(&name)?;
+    builder.set_issuer_name(&name)?;
+    builder.set_pubkey(&pkey)?;
+    builder.set_not_before(Asn1Time::days_from_now(0)?.as_ref())?;
+    builder.set_not_after(Asn1Time::days_from_now(7)?.as_ref())?;
+
+    let san = SubjectAlternativeName::new()
+        .dns("localhost")
+        .ip("127.0.0.1")
+        .build(&builder.x509v3_context(None, None))?;
+    builder.append_extension(san)?;
+    builder.sign(&pkey, MessageDigest::sha256())?;
+
+    let cert_pem = builder.build().to_pem()?;
+    let key_pem = pkey.private_key_to_pem_pkcs8()?;
+    Ok((cert_pem, key_pem))
 }

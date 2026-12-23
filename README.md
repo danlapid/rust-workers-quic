@@ -62,7 +62,7 @@ hello HTTP/3!
 | `workers/quinn-h3/` | Standard Rust `quinn` + `h3` + `rustls` (`ring`) HTTP/3 server (native + Cloudflare Worker). |
 | `workers/quiche-h3/` | Standard Rust `quiche` + `BoringSSL` HTTP/3 server (native + Cloudflare Worker). |
 | `cmake/boringssl-emscripten.cmake` | BoringSSL `OPENSSL_NO_ASM` + Emscripten CMake toolchain wrapper. |
-| `scripts/` | `setup.sh`, `test-worker-h3.sh`, `build-quiche-worker.sh`, `emscripten-env.sh`. |
+| `scripts/` | `build-quiche-worker.sh` + `emscripten-env.sh` (BoringSSL build env for `quiche-h3`), `test-worker-h3.sh`. |
 | `docs/deploy-prod.md` | Deploying to Cloudflare Workers + Spectrum UDP + TLS secrets. |
 | `docs/quiche-boringssl.md` | Compiling `quiche` + BoringSSL to `wasm32-unknown-emscripten`. |
 | `docs/branch-map.md` | Exact toolchain versions and remaining Cargo git patches. |
@@ -77,8 +77,9 @@ Node.js >= 22, Python 3, `cmake` + `llvm` (for BoringSSL in `quiche`), HTTP/3-en
 support.
 
 ```sh
-# 1. One-time setup: installs worker-build 0.9.0, Wrangler, and caches Emscripten
-bash scripts/setup.sh
+# 1. One-time setup: install worker-build 0.9.0 and Wrangler
+cargo install --locked --target "$(rustc -vV | sed -n 's/^host: //p')" worker-build --version 0.9.0
+npm install
 
 # 2. Build and test both HTTP/3 Workers end-to-end
 npm run test:workers
