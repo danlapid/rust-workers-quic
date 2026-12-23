@@ -32,11 +32,6 @@ js-sys = "0.3.107"
 opt-level = "s"
 
 [patch.crates-io]
-wasm-bindgen = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
-wasm-bindgen-futures = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
-wasm-bindgen-macro = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
-wasm-bindgen-macro-support = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
-wasm-bindgen-shared = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
-js-sys = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
-web-sys = { git = "https://github.com/wasm-bindgen/wasm-bindgen" }
+tokio = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
+tokio-macros = { git = "https://github.com/guybedford/tokio", tag = "1.53.1-cf.emscripten" }
 ring = { git = "https://github.com/guybedford/ring", branch = "emscripten" }
